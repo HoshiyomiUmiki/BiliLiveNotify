@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Regression tests for the v1.1.5 onboarding / tray fixes (Qt offscreen)."""
+import json
 import os
 import sys
 import tempfile
@@ -216,6 +217,56 @@ class UiRegressionTests(unittest.TestCase):
         QTimer.singleShot(5000, loop.quit)
         loop.exec()
         self.assertEqual(sorted(results), [0, 1, 2, 3, 4])
+
+    def test_long_uid_query_and_save_roundtrip(self):
+        """B 站 UID 超过 32 位 int 时不能触发 OverflowError，保存值必须精确。"""
+        from bilinotify.ui.dialogs import RoomDialog
+
+        big_uid = 3493272820349794
+        bot = self.store.make_bot("测试机器人", "123456", "1234567890", "test-secret")
+        self.store.config["bots"].append(bot)
+        self.store.save_config()
+        dlg = RoomDialog(self.store, None)
+
+        dlg._query_ok({"room_id": 12345, "uid": big_uid, "up_name": "测试 UP",
+                       "live_status": 0, "title": "测试标题"})
+        self.assertEqual(dlg.dyn_uid.text(), str(big_uid))
+        dlg._on_save()
+        self.assertTrue(dlg.result_room_id)
+
+        self.assertEqual(len(self.store.config["rooms"]), 1)
+        room = self.store.config["rooms"][0]
+        self.assertEqual(room["uid"], big_uid)
+        self.assertEqual(room["dynamic_uid"], big_uid)
+        with open(os.path.join(self.tmp.name, "config.json"), encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["rooms"][0]["dynamic_uid"], big_uid)
+        dlg.deleteLater()
+
+    def test_long_uid_room_list_is_readable_and_tooltip_has_full_values(self):
+        """直播间列表不能再把两段长 UID 硬塞进窄列导致截断。"""
+        from PySide6.QtWidgets import QLabel
+
+        big_uid = 3493272820349794
+        bot = self.store.make_bot("测试机器人", "123456", "1234567890", "test-secret")
+        self.store.config["bots"].append(bot)
+        self.store.config["rooms"].append({
+            "id": "room_long_uid", "room_id": 12345, "uid": big_uid,
+            "dynamic_uid": big_uid, "up_name": "测试 UP", "bot_id": bot["id"],
+            "all_groups": True, "group_ids": [], "enabled": True,
+            "enable_live": True, "enable_dynamics": True, "enable_videos": True,
+            "at_all": {"open": None, "dynamic": None, "video": None},
+        })
+        self.store.save_all()
+        win = self._window()
+        win.navigate("rooms")
+        self.app.processEvents()
+        labels = win.pages["rooms"].findChildren(QLabel)
+        matches = [lb for lb in labels if lb.text() == "UID %s" % big_uid]
+        self.assertEqual(len(matches), 1)
+        self.assertIn(str(big_uid), matches[0].toolTip())
+        self.assertIn("动态 UID", matches[0].toolTip())
+        self.assertFalse(any("动态 UID %s" % big_uid in lb.text() for lb in labels))
 
 
 if __name__ == "__main__":

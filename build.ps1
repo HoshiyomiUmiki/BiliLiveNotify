@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
-$appVersion = "1.1.6"
+$appVersion = "1.1.7"
 $py = Join-Path $root ".venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
     throw "找不到构建虚拟环境：$py。请先创建 .venv 并安装 requirements-build.txt。"

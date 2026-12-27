@@ -14,12 +14,12 @@ VSVersionInfo(
       StringTable('080404b0', [
         StringStruct('CompanyName', 'BiliLiveNotify'),
         StringStruct('FileDescription', 'B站直播 / 动态 QQ 官方机器人通知'),
-  StringStruct('FileVersion', '1.1.6.0'),
+StringStruct('FileVersion', '1.1.7.0'),
         StringStruct('InternalName', 'BiliLiveNotify'),
         StringStruct('LegalCopyright', 'BiliLiveNotify'),
         StringStruct('OriginalFilename', 'BiliLiveNotify.exe'),
         StringStruct('ProductName', 'B站直播通知'),
-  StringStruct('ProductVersion', '1.1.6.0')
+StringStruct('ProductVersion', '1.1.7.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

@@ -80,14 +80,17 @@ def _bold(text):
     return lb
 
 
-def _two_line(title, sub=""):
+def _two_line(title, sub="", tooltip=""):
     w = QWidget()
     v = QVBoxLayout(w)
     v.setContentsMargins(8, 4, 8, 4)
     v.setSpacing(1)
     v.addWidget(_bold(title))
     if sub:
-        v.addWidget(widgets.label(sub, "muted"))
+        sub_label = widgets.label(sub, "muted")
+        if tooltip:
+            sub_label.setToolTip(tooltip)
+        v.addWidget(sub_label)
     return w
 
 
@@ -333,9 +336,13 @@ class RoomsPage(QWidget):
             rid = r.get("id")
             rs = state.get("rooms", {}).get(rid, {}) or {}
             bot = botmap.get(r.get("bot_id"), {})
+            uid = r.get("uid") or "—"
+            dynamic_uid = r.get("dynamic_uid") or "—"
+            uid_sub = ("UID %s" % uid) if str(uid) == str(dynamic_uid) else (
+                "UID %s · 动态 %s" % (uid, dynamic_uid))
             self.table.setCellWidget(row, 0, _two_line(
-                r.get("up_name") or "（尚未查询）",
-                "UID %s · 动态 UID %s" % (r.get("uid") or "—", r.get("dynamic_uid") or "—")))
+                r.get("up_name") or "（尚未查询）", uid_sub,
+                "UID：%s\n动态 UID：%s" % (uid, dynamic_uid)))
             self.table.setItem(row, 1, QTableWidgetItem(str(r.get("room_id") or "")))
             self.table.setItem(row, 2, QTableWidgetItem(bot.get("name") or "未绑定"))
             tg = target_groups(cfg, r)

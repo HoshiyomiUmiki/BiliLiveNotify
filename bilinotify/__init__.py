@@ -3,5 +3,5 @@
 
 APP_NAME = "BiliLiveNotify"
 APP_DISPLAY_NAME = "B站直播通知"
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 __all__ = ["APP_NAME", "APP_DISPLAY_NAME", "APP_VERSION"]

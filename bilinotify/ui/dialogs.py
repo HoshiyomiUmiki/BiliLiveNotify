@@ -3,11 +3,12 @@
 import os
 import time
 
-from PySide6.QtCore import Qt, QTimer, Signal, QObject
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRegularExpression
+from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-                               QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
+                               QScrollArea, QTableWidget, QTableWidgetItem,
                                QHeaderView, QTextEdit, QVBoxLayout, QWidget)
 
 from ..core import bilibili
@@ -216,9 +217,13 @@ class RoomDialog(QDialog):
         f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.up_edit = QLineEdit((room or {}).get("up_name") or "")
         self.up_edit.setPlaceholderText("UP 主昵称（可留空自动获取）")
-        self.dyn_uid = QSpinBox()
-        self.dyn_uid.setRange(0, 2000000000)
-        self.dyn_uid.setValue(int((room or {}).get("dynamic_uid") or (room or {}).get("uid") or 0))
+        # B 站 UID 可能大于 32 位整数的上限，不能用 QSpinBox（C++ int）。
+        self.dyn_uid = QLineEdit()
+        self.dyn_uid.setValidator(QRegularExpressionValidator(
+            QRegularExpression(r"[0-9]{0,24}"), self.dyn_uid))
+        self.dyn_uid.setText(str(int((room or {}).get("dynamic_uid")
+                                     or (room or {}).get("uid") or 0)))
+        self.dyn_uid.setPlaceholderText("查询直播间后自动填入")
         self.dyn_uid.setToolTip("用于抓取 B 站空间动态的 UID。查询直播间后会自动填入；不改 UID 可保持动态监控。")
         f.addRow(_field_label("UP 主昵称"), self.up_edit)
         f.addRow(_field_label("B 站 UID（动态）"), self.dyn_uid)
@@ -390,7 +395,7 @@ class RoomDialog(QDialog):
     def _query_ok(self, info):
         self.room_edit.setText(str(info.get("room_id") or self.room_edit.text()))
         self.up_edit.setText(info.get("up_name") or "")
-        self.dyn_uid.setValue(int(info.get("uid") or 0))
+        self.dyn_uid.setText(str(int(info.get("uid") or 0)))
         st_text, _ = widgets.fmt_state(info.get("live_status"))
         self.info_label.setText("直播间 %s　UP 主：%s（UID %s）　当前：%s\n标题：%s" % (
             info.get("room_id"), info.get("up_name") or "未知", info.get("uid"),
@@ -425,7 +430,13 @@ class RoomDialog(QDialog):
                     custom_ids.append(it.data(Qt.UserRole))
             if not custom_ids:
                 return self._error("已取消「全部群」，请至少勾选一个发送群；或重新勾上「全部群」。")
-        uid = int(self.dyn_uid.value())
+        uid_text = self.dyn_uid.text().strip()
+        try:
+            uid = int(uid_text) if uid_text else 0
+        except ValueError:
+            return self._error("UID 格式不正确：请输入纯数字。")
+        if uid < 0:
+            return self._error("UID 格式不正确：请输入纯数字。")
         if (self.dyn_cb.isChecked() or self.video_cb.isChecked()) and uid <= 0:
             return self._error("开启了动态或新视频通知，但 UID 为 0。请先点击「查询直播间」自动填入 B 站 UID。")
         old = self.room or {}
