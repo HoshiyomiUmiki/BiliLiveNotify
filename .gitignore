@@ -1,0 +1,34 @@
+# Python / virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local builds and downloaded diagnostics
+build/
+build-*/
+build-lab/
+dist/
+dist-portable/
+release/
+_MEI*/
+bln_*/
+*.spec
+*.log
+*.out
+*.err
+*.bak
+
+# Local runtime data (contains DPAPI-encrypted secrets and group openids)
+BiliLiveNotifyData/
+config.json
+state.json
+app.lock
+
+# Private development screenshots; publish only docs/screenshots
+/screenshots/
+docs/screenshots/*.tmp
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store

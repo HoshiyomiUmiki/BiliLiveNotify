@@ -1,0 +1,1031 @@
+# -*- coding: utf-8 -*-
+"""多房间 / 多机器人通知引擎（纯 Python，可在无 Qt 环境下测试）。
+
+每个直播间独立保存状态：live_status / started_at / dynamics 基线 / pending。
+调度线程只负责按间隔把任务交给守护线程；同一房间同一类任务不重叠。
+"""
+import copy
+import io
+import os
+import shutil
+import threading
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+from . import bilibili, browser as browser_mod, screenshot as shot_mod
+from .bilibili import (BiliDynamicClient, BiliRisk, dynamic_text, fmt_duration,
+                       id_key, is_live_rcmd, is_video_dynamic, parse_dynamic, video_text)
+from .logutil import get_logger
+from .models import (active_rooms, bot_by_id, effective_at_all, group_by_id, room_by_id,
+                     room_state, target_groups)
+from .qq import QQClient, TransientError, retry_qq
+
+PENDING_MAX_AGE = 300
+PENDING_MAX_ATTEMPTS = 30
+AT_ALL_TAG = "<qqbot-at-everyone />"
+AT_ALL_TZ = timezone(timedelta(hours=8))
+
+
+class NotificationEngine:
+    def __init__(self, store, room_fetcher=None, dynamic_factory=None,
+                 browser_resolver=None, logger=None):
+        self.store = store
+        self.log = logger or get_logger("bilinotify.engine")
+        self._room_fetcher = room_fetcher or bilibili.fetch_room_info
+        self._dynamic_factory = dynamic_factory
+        self._browser_resolver = browser_resolver or (
+            lambda settings: browser_mod.resolve_browser(settings.get("browser") or {}))
+        self._lock = threading.RLock()
+        self._state_lock = store._lock
+        self.config = copy.deepcopy(store.config)
+        self._clients = {}
+        self._dyn_clients = {}
+        self._dyn_backoff = {}
+        self._next_live = {}
+        self._next_dyn = {}
+        self._running = set()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._scheduler = None
+        self._gen = 0
+        self._build_clients()
+
+    # ------------------------------------------------------------ 生命周期
+    def _make_client(self, bot, cfg):
+        if not bot or not bot.get("enabled", True):
+            return None
+        try:
+            secret = self.store.bot_secret(bot)
+            return QQClient(bot.get("id") or "bot", bot.get("appid"), secret, logger=self.log)
+        except Exception as e:
+            self.log.error("初始化机器人「%s」失败：%s", bot.get("name") or bot.get("id"), e)
+            return None
+
+    def _build_clients(self, cfg=None):
+        cfg = cfg or self.config
+        clients = {}
+        for b in cfg.get("bots", []):
+            c = self._make_client(b, cfg)
+            if c is not None:
+                clients[b["id"]] = c
+        with self._lock:
+            self._clients = clients
+
+    def start(self):
+        with self._lock:
+            if self._scheduler and self._scheduler.is_alive():
+                return
+            self._gen += 1
+            gen = self._gen
+            stop = threading.Event()
+            self._stop = stop
+            self._next_live = {}
+            self._next_dyn = {}
+            self._running = set()
+            self._scheduler = threading.Thread(target=self._scheduler_loop, args=(stop, gen),
+                                               name="notify-scheduler", daemon=True)
+            self._scheduler.start()
+        self.log.info("通知引擎已启动")
+
+    def stop(self):
+        with self._lock:
+            self._gen += 1
+            self._stop.set()
+            self._wake.set()
+            sched = self._scheduler
+            self._running = set()
+        if sched:
+            sched.join(timeout=2)
+        self.log.info("通知引擎已停止")
+
+    def is_running(self):
+        with self._lock:
+            return bool(self._scheduler and self._scheduler.is_alive())
+
+    def reload(self):
+        """配置保存后调用：重建 bot 客户端、清空动态客户端缓存并立即重新调度。"""
+        with self._lock:
+            self.config = copy.deepcopy(self.store.config)
+            self._build_clients()
+            self._dyn_clients = {}
+            self._dyn_backoff = {}
+            self._next_live = {}
+            self._next_dyn = {}
+        self._wake.set()
+        self.log.info("配置已重新加载，机器人 %s 个、群 %s 个、直播间 %s 个",
+                      len(self.config.get("bots", [])), len(self.config.get("groups", [])),
+                      len(self.config.get("rooms", [])))
+
+    def _client_for(self, bot_id):
+        with self._lock:
+            c = self._clients.get(bot_id)
+        if c:
+            return c
+        bot = bot_by_id(self.config, bot_id)
+        c = self._make_client(bot, self.config)
+        if c:
+            with self._lock:
+                self._clients[bot_id] = c
+        return c
+
+    # ------------------------------------------------------------ 调度
+    def request_poll(self, room_id=None, kind=None):
+        """kind: None / 'live' / 'dynamic'；room_id=None 表示所有房间。立即唤醒调度。"""
+        with self._lock:
+            for r in self.config.get("rooms", []):
+                if room_id is not None and r.get("id") != room_id:
+                    continue
+                if kind in (None, "live") and r.get("enable_live", True):
+                    self._next_live[r["id"]] = 0
+                if kind in (None, "dynamic") and (r.get("enable_dynamics", True)
+                                                  or r.get("enable_videos", True)):
+                    self._next_dyn[r["id"]] = 0
+        self._wake.set()
+
+    def _scheduler_loop(self, stop, gen):
+        started = time.time()
+        while not stop.is_set():
+            try:
+                with self._lock:
+                    cfg = self.config
+                    settings = cfg.get("settings") or {}
+                    live_iv = max(5, int(settings.get("poll_interval", 10)))
+                    dyn_iv = max(30, int(settings.get("dynamic_poll_interval", 60)))
+                    active = active_rooms(cfg)
+                    now = time.time()
+                    for idx, room in enumerate(active):
+                        rid = room["id"]
+                        if room.get("enable_live", True):
+                            due = self._next_live.get(rid)
+                            if due is None:
+                                due = started + min(2.0, 0.25 * idx)
+                                self._next_live[rid] = due
+                            if now >= due and ("live", rid) not in self._running:
+                                self._next_live[rid] = now + live_iv
+                                self._submit_locked("live", room, cfg, gen)
+                        if room.get("enable_dynamics", True) or room.get("enable_videos", True):
+                            due = self._next_dyn.get(rid)
+                            if due is None:
+                                due = started + 0.8 + min(3.0, 0.4 * idx)
+                                self._next_dyn[rid] = due
+                            if now >= due and ("dynamic", rid) not in self._running:
+                                self._next_dyn[rid] = now + dyn_iv
+                                self._submit_locked("dynamic", room, cfg, gen)
+            except Exception:
+                self.log.exception("scheduler loop error")
+            self._wake.wait(0.25)
+            self._wake.clear()
+
+    def _submit_locked(self, kind, room, cfg, gen):
+        key = (kind, room["id"])
+        if key in self._running:
+            return
+        self._running.add(key)
+        room_copy = copy.deepcopy(room)
+        t = threading.Thread(target=self._job_wrapper,
+                             args=(gen, key, kind, room_copy, cfg),
+                             name="notify-%s-%s" % (kind, room["id"]), daemon=True)
+        t.start()
+
+    def _job_wrapper(self, gen, key, kind, room, cfg):
+        try:
+            if kind == "live":
+                self._poll_live(room, cfg)
+            else:
+                self._poll_dynamic(room, cfg)
+        except Exception as e:
+            self.log.error("%s 任务失败（房间 %s）：%s", kind, room.get("room_id"), e)
+            self.log.debug("task failure detail", exc_info=True)
+        finally:
+            with self._lock:
+                if self._gen == gen:
+                    self._running.discard(key)
+
+    # ------------------------------------------------------------ 通用
+    @staticmethod
+    def _text_from_template(template, fallback, **values):
+        try:
+            return template.format(**values)
+        except Exception:
+            return fallback
+
+    def _save_state(self):
+        # 调用方应处于 self._state_lock（store._lock，可重入）
+        self.store.save_state()
+
+    # ------------------------------------------------------------ @全体 / Markdown
+    @staticmethod
+    def _at_all_day():
+        """官方每日额度按自然日（UTC+8）计算。"""
+        return datetime.now(AT_ALL_TZ).strftime("%Y%m%d")
+
+    def _claim_at_all(self, bot_id, openid, kind):
+        """发送前占用某机器人某群当天的 @全体额度。返回 False 表示今日不可再用。"""
+        if not bot_id or not openid:
+            return False
+        today = self._at_all_day()
+        with self._state_lock:
+            usage = self.store.state.setdefault("at_all_usage", {})
+            if not isinstance(usage, dict):
+                usage = {}
+                self.store.state["at_all_usage"] = usage
+            bot_usage = usage.setdefault(str(bot_id), {})
+            if not isinstance(bot_usage, dict):
+                bot_usage = {}
+                usage[str(bot_id)] = bot_usage
+            if str(bot_usage.get(openid) or "") == today:
+                self.log.info("@全体跳过（今日已用）：bot=%s group=%s kind=%s",
+                              bot_id, openid, kind)
+                return False
+            bot_usage[openid] = today
+            self._save_state()
+        self.log.info("@全体额度已占用：bot=%s group=%s kind=%s day=%s",
+                      bot_id, openid, kind, today)
+        return True
+
+    @staticmethod
+    def _image_size(data):
+        if not data:
+            return None
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as im:
+                w, h = im.size
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _markdown_image(alt, url, size=None):
+        if size:
+            return "![%s #%dpx #%dpx](%s)" % (alt, int(size[0]), int(size[1]), url)
+        return "![%s](%s)" % (alt, url)
+
+    def _fetch_image_bytes(self, url, limit=10 * 1024 * 1024):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": bilibili.BILI_UA,
+                "Referer": "https://www.bilibili.com/",
+            })
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read(limit + 1)
+            if len(data) > limit:
+                return None
+            return data
+        except Exception as e:
+            self.log.debug("读取图片尺寸失败：%s", e)
+            return None
+
+    def _send_tagged_markdown(self, client, openid, text, image_url="", image_data=None,
+                              filename="atall.png", alt="B站直播通知"):
+        """发送一条 Markdown：图片（可选）在上 → @全体 → 文案。
+
+        本地卡片先走素材管理换成 qqbot-media:// 引用，成功后删除素材释放额度；
+        公网图片直接引用；无图则发带 @全体 标记的文本消息。本方法只尝试一次。
+        """
+        uploaded_id = None
+        try:
+            url = image_url or ""
+            size = None
+            if image_data:
+                res = client.upload_media_image(image_data, filename)
+                url = (res or {}).get("url") or ""
+                uploaded_id = (res or {}).get("image_id")
+                size = self._image_size(image_data)
+            elif url:
+                blob = self._fetch_image_bytes(url)
+                size = self._image_size(blob) if blob else None
+            if url:
+                content = self._markdown_image(alt, url, size) + "\n" + AT_ALL_TAG + "\n" + text
+                client.send_markdown(openid, content)
+            else:
+                client.send_text(openid, AT_ALL_TAG + "\n" + text)
+            return True
+        finally:
+            if uploaded_id:
+                try:
+                    client.delete_media_image(uploaded_id)
+                except Exception as e:
+                    self.log.debug("删除 @全体 素材失败（不影响已发送消息）：%s", e)
+
+    # ------------------------------------------------------------ pending（仅开播/下播）
+    def _queue_pending(self, st, bot_id, event_key, text, cover_url, target):
+        now = time.time()
+        item = {
+            "bot_id": bot_id,
+            "key": event_key,
+            "openid": target.get("openid"),
+            "name": target.get("name") or target.get("openid"),
+            "group_id": target.get("id"),
+            "text": text,
+            "cover": cover_url or "",
+            "created": now,
+            "expires": now + PENDING_MAX_AGE,
+            "attempts": 0,
+        }
+        pending = st.get("pending")
+        if not isinstance(pending, list):
+            pending = []
+        for i, old in enumerate(pending):
+            if (isinstance(old, dict) and old.get("key") == event_key
+                    and old.get("openid") == item["openid"]):
+                pending[i] = item
+                break
+        else:
+            pending.append(item)
+        st["pending"] = pending
+        self._save_state()
+        self.log.warning("已把失败群加入延迟补发队列：key=%s group=%s（%ss内重试）",
+                         event_key, item["name"], PENDING_MAX_AGE)
+
+    def _drop_pending_key(self, st, key):
+        pending = st.get("pending")
+        if not isinstance(pending, list) or not pending:
+            return
+        keep = [it for it in pending
+                if not (isinstance(it, dict) and it.get("key") == key)]
+        if len(keep) != len(pending):
+            st["pending"] = keep
+            self._save_state()
+            self.log.info("已清理过期的 %s 补发队列 %s 条", key, len(pending) - len(keep))
+
+    def _send_pending_item(self, client, item, settings):
+        openid = item["openid"]
+        text = item.get("text") or ""
+        cover = item.get("cover") or ""
+        combine = bool(settings.get("combine_media_text", True))
+        if combine and settings.get("send_cover", True) and cover:
+            try:
+                retry_qq("补发合并封面+文案至 %s" % openid,
+                         lambda: client.send_cover(openid, cover, text),
+                         attempts=2, logger=self.log)
+                return
+            except Exception as e:
+                self.log.warning("补发合并消息失败（%s），尝试纯文字：%s", openid, e)
+        retry_qq("补发文字至 %s" % openid, lambda: client.send_text(openid, text),
+                 attempts=2, logger=self.log)
+
+    def _flush_pending(self, room, cfg):
+        rid = room["id"]
+        bot_id = room.get("bot_id")
+        with self._state_lock:
+            st = room_state(self.store.state, rid)
+            pending = copy.deepcopy(st.get("pending") or [])
+        if not pending:
+            return 0
+        client = self._client_for(bot_id)
+        if not client:
+            return 0
+        settings = cfg["settings"]
+        now = time.time()
+        keep = []
+        sent = 0
+        changed = False
+        for item in pending:
+            if not isinstance(item, dict) or not item.get("openid"):
+                changed = True
+                continue
+            if item.get("bot_id") and item.get("bot_id") != bot_id:
+                changed = True
+                self.log.warning("丢弃属于其它机器人的补发项：%s", item.get("name"))
+                continue
+            name = item.get("name") or item.get("openid")
+            if now >= float(item.get("expires") or 0):
+                self.log.warning("补发已过期：key=%s group=%s", item.get("key"), name)
+                changed = True
+                continue
+            if int(item.get("attempts") or 0) >= PENDING_MAX_ATTEMPTS:
+                self.log.warning("补发达到上限 %s 次：group=%s", PENDING_MAX_ATTEMPTS, name)
+                changed = True
+                continue
+            try:
+                self._send_pending_item(client, item, settings)
+                sent += 1
+                changed = True
+                self.log.info("补发成功：key=%s group=%s", item.get("key"), name)
+            except Exception as e:
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                keep.append(item)
+                changed = True
+                self.log.warning("补发失败：key=%s group=%s attempts=%s/%s：%s",
+                                 item.get("key"), name, item["attempts"],
+                                 PENDING_MAX_ATTEMPTS, e)
+        if changed:
+            with self._state_lock:
+                st = room_state(self.store.state, rid)
+                st["pending"] = keep
+                self._save_state()
+        return sent
+
+    # ------------------------------------------------------------ 开播/下播发送
+    def _send_live_group(self, client, target, text, cover_url, settings, allow_at_all=False):
+        openid = target.get("openid")
+        combine = bool(settings.get("combine_media_text", True))
+        use_cover = bool(settings.get("send_cover", True)) and bool(cover_url)
+        err = None
+        if allow_at_all and self._claim_at_all(getattr(client, "bot_id", ""), openid, "open"):
+            try:
+                if combine and use_cover:
+                    self._send_tagged_markdown(client, openid, text, image_url=cover_url,
+                                               alt="B站直播通知")
+                else:
+                    client.send_text(openid, AT_ALL_TAG + "\n" + text)
+                self.log.info("已发送带@全体开播提醒 -> %s", openid)
+                if (not combine) and use_cover:
+                    try:
+                        retry_qq("旧版两步封面至 %s" % openid,
+                                 lambda: client.send_cover(openid, cover_url),
+                                 attempts=2, logger=self.log)
+                    except Exception as e:
+                        self.log.warning("旧版封面发送失败（%s）：%s", openid, e)
+                return True, None
+            except Exception as e:
+                self.log.warning("@全体开播提醒到 %s 发送失败，降级为不带@的普通消息：%s",
+                                 openid, e)
+        try:
+            if combine and use_cover:
+                try:
+                    retry_qq("合并封面+文案至 %s" % openid,
+                             lambda: client.send_cover(openid, cover_url, text),
+                             logger=self.log)
+                    self.log.info("已发送合并封面+文案 -> %s", openid)
+                    return True, None
+                except Exception as e:
+                    err = e
+                    self.log.error("发送到 %s 重试后失败：%s", openid, e)
+                    try:
+                        retry_qq("降级纯文字至 %s" % openid,
+                                 lambda: client.send_text(openid, text),
+                                 attempts=2, logger=self.log)
+                        self.log.info("已降级发送纯文字 -> %s", openid)
+                        return True, None
+                    except Exception as e2:
+                        return False, e2
+            else:
+                try:
+                    retry_qq("文字至 %s" % openid, lambda: client.send_text(openid, text),
+                             logger=self.log)
+                    self.log.info("已发送文字 -> %s", openid)
+                    if (not combine) and use_cover:
+                        try:
+                            retry_qq("封面至 %s" % openid,
+                                     lambda: client.send_cover(openid, cover_url),
+                                     attempts=2, logger=self.log)
+                            self.log.info("已发送旧版两步封面 -> %s", openid)
+                        except Exception as e:
+                            self.log.warning("旧版封面发送失败（%s）：%s", openid, e)
+                    return True, None
+                except Exception as e:
+                    return False, e
+        except Exception as e:
+            return False, e
+
+    def _deliver_live(self, room, cfg, text, cover, event_key, st):
+        """向房间的群发送一条开播/下播通知；返回成功群数。"""
+        bot_id = room.get("bot_id")
+        targets = target_groups(cfg, room)
+        settings = cfg["settings"]
+        if not targets:
+            self.log.warning("直播间 %s 没有可用发送群，跳过 %s 通知并推进状态",
+                             room.get("room_id"), event_key)
+            return 0
+        client = self._client_for(bot_id)
+        if not client:
+            self.log.error("直播间 %s 的负责机器人不可用，无法发送", room.get("room_id"))
+            return 0
+        ok = 0
+        failed = []
+        allow_at_all = (event_key == "open" and effective_at_all(settings, room, "open"))
+        for target in targets:
+            sent_ok, err = self._send_live_group(client, target, text, cover, settings,
+                                                 allow_at_all=allow_at_all)
+            if sent_ok:
+                ok += 1
+            else:
+                failed.append((target, err))
+                self.log.error("发送到群 %s 最终失败：%s", target.get("name") or target.get("openid"), err)
+        if ok > 0 and failed:
+            for target, err in failed:
+                if isinstance(err, TransientError):
+                    self._queue_pending(st, bot_id, event_key, text, cover or "", target)
+        return ok
+
+    # ------------------------------------------------------------ 直播轮询
+    def _poll_live(self, room, cfg):
+        rid = room["id"]
+        settings = cfg["settings"]
+        log = self.log
+        try:
+            info = self._room_fetcher(int(room["room_id"]))
+        except Exception as e:
+            log.warning("直播间 %s 查询失败：%s", room.get("room_id"), e)
+            return
+        live = 1 if int(info.get("live_status") or 0) == 1 else 0
+        title = info.get("title") or ""
+        cover = info.get("user_cover") or ""
+        with self._state_lock:
+            st = room_state(self.store.state, rid)
+            prev = st.get("live_status")
+        self._flush_pending(room, cfg)
+        log.info("直播间 %s 轮询：live_status=%s prev=%s title=%r",
+                 room.get("room_id"), live, prev, title)
+        if prev is None:
+            with self._state_lock:
+                st = room_state(self.store.state, rid)
+                st["live_status"] = live
+                st["last_title"] = title
+                if live == 1:
+                    st["started_at"] = info.get("live_time") or ""
+                self._save_state()
+            log.info("直播间 %s 初始状态已保存（live=%s）", room.get("room_id"), live)
+            return
+        name = room.get("up_name") or info.get("up_name") or "UP"
+        if prev == 0 and live == 1:
+            text = self._text_from_template(
+                settings["templates"]["open"],
+                "【开播提醒】%s 开播啦~\n%s\nhttps://live.bilibili.com/%s" % (
+                    name, title, room.get("room_id")),
+                name=name, title=title, room_id=room.get("room_id"))
+            targets = target_groups(cfg, room)
+            sent = self._deliver_live(room, cfg, text, cover, "open", st)
+            if targets and sent == 0:
+                log.error("直播间 %s 开播通知全群失败，下一轮重试", room.get("room_id"))
+                return
+            with self._state_lock:
+                st = room_state(self.store.state, rid)
+                self._drop_pending_key(st, "close")
+                st["live_status"] = 1
+                st["started_at"] = info.get("live_time") or time.strftime("%Y-%m-%d %H:%M:%S")
+                st["last_title"] = title
+                st["last_notify_ts"] = time.time()
+                st["last_notify_kind"] = "open"
+                self._save_state()
+            log.info("开播通知已处理：房间 %s，成功群数 %s", room.get("room_id"), sent)
+        elif prev == 1 and live == 0:
+            duration = fmt_duration(st.get("started_at", ""))
+            text = self._text_from_template(
+                settings["templates"]["close"],
+                "【下播提醒】%s 下播啦！\n直播时长：%s" % (name, duration),
+                name=name, duration=duration)
+            targets = target_groups(cfg, room)
+            sent = self._deliver_live(room, cfg, text, None, "close", st)
+            if targets and sent == 0:
+                log.error("直播间 %s 下播通知全群失败，下一轮重试", room.get("room_id"))
+                return
+            with self._state_lock:
+                st = room_state(self.store.state, rid)
+                self._drop_pending_key(st, "open")
+                st["live_status"] = 0
+                st["started_at"] = ""
+                st["last_notify_ts"] = time.time()
+                st["last_notify_kind"] = "close"
+                self._save_state()
+            log.info("下播通知已处理：房间 %s，时长 %s，成功群数 %s",
+                     room.get("room_id"), duration, sent)
+        else:
+            if title != st.get("last_title"):
+                with self._state_lock:
+                    st = room_state(self.store.state, rid)
+                    st["last_title"] = title
+                    self._save_state()
+
+    # ------------------------------------------------------------ 动态
+    def _make_dynamic_client(self, room, settings):
+        dyn = settings.get("dynamics") or {}
+        uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
+        return BiliDynamicClient(uid, cookie=dyn.get("bili_cookie") or "",
+                                 retries=int(dyn.get("feed_retries", 4)),
+                                 retry_delay=float(dyn.get("retry_delay", 2)),
+                                 logger=self.log)
+
+    def _get_dynamic_client(self, room, settings):
+        rid = room["id"]
+        with self._lock:
+            c = self._dyn_clients.get(rid)
+        if c is None:
+            c = self._dynamic_factory(room, settings) if self._dynamic_factory else \
+                self._make_dynamic_client(room, settings)
+            with self._lock:
+                self._dyn_clients[rid] = c
+        return c
+
+    def _dynamic_message_text(self, d, settings, kind="dynamic"):
+        templates = settings.get("templates") or {}
+        if kind == "video":
+            return video_text(d, templates.get("video") or templates.get("dynamic") or "")
+        return dynamic_text(d, templates.get("dynamic") or "")
+
+    def _send_dynamic_legacy(self, d, settings, client, targets, kind="dynamic", room=None):
+        text = self._dynamic_message_text(d, settings, kind)
+        allow_at = bool(room) and effective_at_all(settings, room, kind)
+        ok = 0
+        for g in targets:
+            openid = g.get("openid")
+            if not openid:
+                continue
+            if allow_at and self._claim_at_all(getattr(client, "bot_id", ""), openid, kind):
+                try:
+                    client.send_text(openid, AT_ALL_TAG + "\n" + text)
+                    self.log.info("旧版带@全体%s文字已发送 -> %s（%s）",
+                                  "新视频" if kind == "video" else "动态", openid, d.get("id"))
+                    ok += 1
+                    continue
+                except Exception as e:
+                    self.log.warning("@全体提醒到 %s 发送失败，降级为普通文字：%s", openid, e)
+            try:
+                retry_qq("动态文字至 %s" % openid, lambda: client.send_text(openid, text),
+                         attempts=2, logger=self.log)
+                self.log.info("旧版动态文字已发送 -> %s（%s）", openid, d.get("id"))
+                ok += 1
+            except Exception as e:
+                self.log.error("旧版动态文字到 %s 失败：%s", openid, e)
+        if ok == 0:
+            return 0
+        tmp = None
+        try:
+            png, tmp = shot_mod.render_dynamic_card(
+                d, self._browser_resolver(settings),
+                max_images=int(settings["dynamics"].get("max_images", 4)), logger=self.log)
+            data = open(png, "rb").read()
+            for g in targets:
+                try:
+                    retry_qq("旧版动态卡片至 %s" % g["openid"],
+                             lambda: client.send_image_data(
+                                 g["openid"], data, "dynamic_%s.png" % d.get("id")),
+                             attempts=2, logger=self.log)
+                except Exception as e:
+                    self.log.warning("旧版动态卡片到 %s 失败：%s", g.get("openid"), e)
+        except Exception as e:
+            self.log.warning("动态截图失败，降级使用原图：%s", e)
+            imgs = d.get("images") or []
+            if imgs:
+                for g in targets:
+                    try:
+                        retry_qq("动态原图至 %s" % g.get("openid"),
+                                 lambda: client.send_cover(g["openid"], imgs[0]),
+                                 attempts=2, logger=self.log)
+                    except Exception as e2:
+                        self.log.warning("动态原图到 %s 失败：%s", g.get("openid"), e2)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+        return ok
+
+    def _send_dynamic(self, d, settings, client, targets, kind="dynamic", room=None):
+        """默认：每个群一条「卡片图/原图在上 + 文案在下」的 msg_type=7 消息。
+
+        若该类通知启用 @全体 且本群今日额度可用，改发一条 Markdown 消息：
+        Markdown 图片 → @全体 → 文案。失败立即降级为不带 @ 的普通图文。
+        """
+        if not settings.get("combine_media_text", True):
+            return self._send_dynamic_legacy(d, settings, client, targets, kind=kind, room=room)
+        text = self._dynamic_message_text(d, settings, kind)
+        allow_at = bool(room) and effective_at_all(settings, room, kind)
+        tmp = None
+        png = None
+        if settings["dynamics"].get("screenshot", True):
+            try:
+                b = self._browser_resolver(settings)
+                if not b:
+                    raise browser_mod.BrowserError("未检测到可用浏览器")
+                png, tmp = shot_mod.render_dynamic_card(
+                    d, b, max_images=int(settings["dynamics"].get("max_images", 4)),
+                    logger=self.log)
+            except Exception as e:
+                self.log.warning("动态卡片截图失败，将降级：%s", e)
+        data = None
+        if png:
+            try:
+                with open(png, "rb") as f:
+                    data = f.read()
+            except Exception as e:
+                self.log.warning("读取动态卡片失败：%s", e)
+        ok = 0
+        try:
+            for g in targets:
+                openid = g.get("openid")
+                if not openid:
+                    continue
+                if allow_at and self._claim_at_all(getattr(client, "bot_id", ""), openid, kind):
+                    try:
+                        img_url = ""
+                        if not data and d.get("images"):
+                            img_url = d["images"][0]
+                        self._send_tagged_markdown(
+                            client, openid, text, image_url=img_url, image_data=data,
+                            filename="dynamic_%s.png" % d.get("id"), alt="B站动态")
+                        self.log.info("已发送带@全体%s提醒 -> %s（%s）",
+                                      "新视频" if kind == "video" else "动态",
+                                      openid, d.get("id"))
+                        ok += 1
+                        continue
+                    except Exception as e:
+                        self.log.warning("@全体提醒到 %s 发送失败，降级为普通图文：%s", openid, e)
+                try:
+                    if data:
+                        retry_qq("动态卡片+文案至 %s" % openid,
+                                 lambda: client.send_image_data(
+                                     openid, data, "dynamic_%s.png" % d.get("id"), text),
+                                 attempts=2, logger=self.log)
+                        self.log.info("已发送合并动态卡片+文案 -> %s（%s）", openid, d.get("id"))
+                    elif d.get("images"):
+                        retry_qq("动态原图+文案至 %s" % openid,
+                                 lambda: client.send_cover(openid, d["images"][0], text),
+                                 attempts=2, logger=self.log)
+                        self.log.info("已发送合并动态原图+文案 -> %s（%s）", openid, d.get("id"))
+                    else:
+                        retry_qq("动态纯文字至 %s" % openid,
+                                 lambda: client.send_text(openid, text),
+                                 attempts=2, logger=self.log)
+                        self.log.info("已发送动态纯文字 -> %s（%s）", openid, d.get("id"))
+                    ok += 1
+                except Exception as e:
+                    self.log.warning("动态合并发送到 %s 失败：%s", openid, e)
+                    try:
+                        retry_qq("动态降级文字至 %s" % openid,
+                                 lambda: client.send_text(openid, text),
+                                 attempts=2, logger=self.log)
+                        self.log.info("动态降级纯文字已发送 -> %s", openid)
+                        ok += 1
+                    except Exception as e2:
+                        self.log.error("动态降级文字到 %s 也失败：%s", openid, e2)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+        return ok
+
+    def _poll_dynamic(self, room, cfg):
+        rid = room["id"]
+        settings = cfg["settings"]
+        dyn = settings["dynamics"]
+        log = self.log
+        if not (room.get("enable_dynamics", True) or room.get("enable_videos", True)):
+            return
+        uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
+        if uid <= 0:
+            log.warning("直播间 %s 动态 UID 无效，跳过", room.get("room_id"))
+            return
+        with self._lock:
+            backoff = self._dyn_backoff.get(rid, 0)
+        if time.time() < backoff:
+            return
+        try:
+            dc = self._get_dynamic_client(room, settings)
+            items = dc.fetch_feed()
+        except BiliRisk as e:
+            with self._lock:
+                self._dyn_backoff[rid] = time.time() + int(dyn.get("backoff_on_412", 600))
+            log.warning("B 站风控 412，直播间 %s 动态轮询暂停 %ss：%s",
+                        room.get("room_id"), dyn.get("backoff_on_412", 600), e)
+            return
+        except Exception as e:
+            log.warning("直播间 %s 动态查询失败：%s", room.get("room_id"), e)
+            return
+        if not items:
+            return
+        parsed = [parse_dynamic(i, default_name=room.get("up_name") or "UP") for i in items]
+        parsed = [p for p in parsed if p.get("id") and p.get("pub_ts", 0) > 0]
+        if not parsed:
+            return
+        parsed.sort(key=lambda p: (p["pub_ts"], id_key(p)))
+        log.info("直播间 %s 动态轮询：items=%s latest=%s", room.get("room_id"),
+                 len(parsed), parsed[-1]["id"])
+        with self._state_lock:
+            st = room_state(self.store.state, rid)
+            ds = st.setdefault("dynamics", {"last_pub_ts": 0, "last_id": "", "initialized": False})
+            if not ds.get("initialized"):
+                latest = parsed[-1]
+                ds["last_pub_ts"] = latest["pub_ts"]
+                ds["last_id"] = latest["id"]
+                ds["initialized"] = True
+                self._save_state()
+                log.info("直播间 %s 动态基线已建立：id=%s pub_ts=%s",
+                         room.get("room_id"), latest["id"], latest["pub_ts"])
+                return
+            last_ts = int(ds.get("last_pub_ts") or 0)
+            last_id = str(ds.get("last_id") or "")
+        targets = target_groups(cfg, room)
+        if not targets:
+            with self._state_lock:
+                ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
+                ds2["last_pub_ts"] = parsed[-1]["pub_ts"]
+                ds2["last_id"] = parsed[-1]["id"]
+                ds2["initialized"] = True
+                self._save_state()
+            log.warning("直播间 %s 没有可用群，跳过动态通知并更新基线", room.get("room_id"))
+            return
+
+        def is_new(p):
+            if p["pub_ts"] > last_ts:
+                return True
+            if p["pub_ts"] < last_ts:
+                return False
+            try:
+                return int(p["id"]) > int(last_id or 0)
+            except Exception:
+                return p["id"] != last_id
+
+        new_items = [p for p in parsed if is_new(p)]
+        if not new_items:
+            return
+        log.info("直播间 %s 发现新动态：%s", room.get("room_id"), [p["id"] for p in new_items])
+        client = self._client_for(room.get("bot_id"))
+        if not client:
+            log.error("直播间 %s 的机器人不可用，无法发送动态", room.get("room_id"))
+            return
+        sent_count = 0
+        for p in new_items:
+            if dyn.get("skip_live_rcmd", True) and is_live_rcmd(p):
+                with self._state_lock:
+                    ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
+                    ds2["last_pub_ts"] = p["pub_ts"]
+                    ds2["last_id"] = p["id"]
+                    self._save_state()
+                log.info("已跳过直播自动动态（live_rcmd）：id=%s type=%s major=%s",
+                         p["id"], p.get("type"), p.get("major_type"))
+                continue
+            is_video = is_video_dynamic(p)
+            if is_video and not room.get("enable_videos", True):
+                with self._state_lock:
+                    ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
+                    ds2["last_pub_ts"] = p["pub_ts"]
+                    ds2["last_id"] = p["id"]
+                    self._save_state()
+                log.info("已跳过新视频提醒（enable_videos=false）：id=%s type=%s",
+                         p["id"], p.get("type"))
+                continue
+            if (not is_video) and not room.get("enable_dynamics", True):
+                with self._state_lock:
+                    ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
+                    ds2["last_pub_ts"] = p["pub_ts"]
+                    ds2["last_id"] = p["id"]
+                    self._save_state()
+                log.info("已跳过普通动态提醒（enable_dynamics=false）：id=%s type=%s",
+                         p["id"], p.get("type"))
+                continue
+            if sent_count >= int(dyn.get("max_per_cycle", 5)):
+                break
+            kind = "video" if is_video else "dynamic"
+            sent = self._send_dynamic(p, settings, client, targets, kind=kind, room=room)
+            if sent == 0:
+                log.error("动态 %s 所有群均发送失败，本轮停止，等待下次重试", p["id"])
+                return
+            with self._state_lock:
+                ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
+                ds2["last_pub_ts"] = p["pub_ts"]
+                ds2["last_id"] = p["id"]
+                self._save_state()
+            sent_count += 1
+            log.info("%s已通知：id=%s type=%s action=%s",
+                     "新视频" if is_video else "动态", p["id"], p["type"], p["action"])
+
+    # ------------------------------------------------------------ 工具功能（UI 后台调用）
+    def rebuild_baseline(self, room_id, attempts=3, wait_seconds=5):
+        """重建某房间的动态基线（不发历史）。返回最新动态 dict；失败抛异常。"""
+        cfg = copy.deepcopy(self.store.config)
+        room = room_by_id(cfg, room_id)
+        if not room:
+            raise ValueError("直播间不存在")
+        settings = cfg["settings"]
+        dyn = settings["dynamics"]
+        uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
+        dc = BiliDynamicClient(uid, cookie=dyn.get("bili_cookie") or "",
+                               retries=int(dyn.get("feed_retries", 4)),
+                               retry_delay=float(dyn.get("retry_delay", 2)), logger=self.log)
+        last_err = None
+        for i in range(max(1, attempts)):
+            try:
+                items = dc.fetch_feed()
+                parsed = [parse_dynamic(x, default_name=room.get("up_name") or "UP") for x in items]
+                parsed = [p for p in parsed if p.get("id") and p.get("pub_ts", 0) > 0]
+                if parsed:
+                    latest = max(parsed, key=lambda p: (p["pub_ts"], id_key(p)))
+                    with self._state_lock:
+                        ds = room_state(self.store.state, room_id).setdefault("dynamics", {})
+                        ds["last_pub_ts"] = latest["pub_ts"]
+                        ds["last_id"] = latest["id"]
+                        ds["initialized"] = True
+                        self._save_state()
+                    self.log.info("已重建直播间 %s 动态基线：id=%s", room.get("room_id"), latest["id"])
+                    return latest
+                last_err = "feed 为空"
+            except Exception as e:
+                last_err = e
+            if i + 1 < attempts:
+                time.sleep(wait_seconds)
+        raise RuntimeError("重建基线失败：%s" % last_err)
+
+    def test_send_text(self, bot_id, group_id, text):
+        cfg = copy.deepcopy(self.store.config)
+        g = group_by_id(cfg, group_id)
+        if not g or g.get("bot_id") != bot_id:
+            raise ValueError("群不属于所选机器人")
+        c = self._client_for(bot_id)
+        if not c:
+            raise ValueError("机器人不可用")
+        return c.send_text(g["openid"], text)
+
+    def test_send_cover(self, bot_id, group_id, room_id):
+        cfg = copy.deepcopy(self.store.config)
+        g = group_by_id(cfg, group_id)
+        room = room_by_id(cfg, room_id)
+        if not g or not room or g.get("bot_id") != bot_id or room.get("bot_id") != bot_id:
+            raise ValueError("群或直播间与机器人不匹配")
+        info = self._room_fetcher(int(room["room_id"]))
+        settings = cfg["settings"]
+        name = room.get("up_name") or info.get("up_name") or "UP"
+        text = self._text_from_template(
+            settings["templates"]["open"],
+            "【测试】%s 开播啦~\n%s\nhttps://live.bilibili.com/%s" % (
+                name, info.get("title") or "", room.get("room_id")),
+            name=name, title="（测试）" + (info.get("title") or ""),
+            room_id=room.get("room_id"))
+        c = self._client_for(bot_id)
+        if not c:
+            raise ValueError("机器人不可用")
+        ok, err = self._send_live_group(c, g, "【测试】\n" + text,
+                                        info.get("user_cover") or "", settings)
+        if not ok:
+            raise err or RuntimeError("发送失败")
+        return True
+
+    def test_send_dynamic(self, bot_id, group_id, room_id, dyn_id):
+        cfg = copy.deepcopy(self.store.config)
+        g = group_by_id(cfg, group_id)
+        room = room_by_id(cfg, room_id)
+        if not g or not room or g.get("bot_id") != bot_id:
+            raise ValueError("群、直播间与机器人不匹配")
+        settings = cfg["settings"]
+        dyn = settings["dynamics"]
+        uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
+        dc = BiliDynamicClient(uid, cookie=dyn.get("bili_cookie") or "",
+                               retries=int(dyn.get("feed_retries", 4)),
+                               retry_delay=float(dyn.get("retry_delay", 2)), logger=self.log)
+        item = dc.fetch_detail(dyn_id)
+        d = parse_dynamic(item, default_name=room.get("up_name") or "UP")
+        kind = "video" if is_video_dynamic(d) else "dynamic"
+        text = "【测试】\n" + self._dynamic_message_text(d, settings, kind)
+        c = self._client_for(bot_id)
+        if not c:
+            raise ValueError("机器人不可用")
+        tmp = None
+        try:
+            png = None
+            if dyn.get("screenshot", True):
+                try:
+                    b = self._browser_resolver(settings)
+                    if b:
+                        png, tmp = shot_mod.render_dynamic_card(
+                            d, b, max_images=int(dyn.get("max_images", 4)), logger=self.log)
+                except Exception as e:
+                    self.log.warning("测试动态卡片截图失败：%s", e)
+            if png:
+                data = open(png, "rb").read()
+                c.send_image_data(g["openid"], data, "dynamic_%s.png" % d.get("id"), text)
+            elif d.get("images"):
+                c.send_cover(g["openid"], d["images"][0], text)
+            else:
+                c.send_text(g["openid"], text)
+            return d.get("id") or str(dyn_id)
+        except Exception as e:
+            self.log.warning("测试动态图文失败，降级纯文字：%s", e)
+            self._client_for(bot_id).send_text(g["openid"], text)
+            return d.get("id") or str(dyn_id)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def preview_dynamic(self, room_id, dyn_id, out_png):
+        """抓取并解析动态、可选渲染卡片到 out_png；返回 (dynamic, text, png_or_None)。"""
+        cfg = copy.deepcopy(self.store.config)
+        room = room_by_id(cfg, room_id)
+        settings = cfg["settings"]
+        dyn = settings["dynamics"]
+        uid = int(room.get("dynamic_uid") or room.get("uid") or 0) if room else 0
+        dc = BiliDynamicClient(uid or 1, cookie=dyn.get("bili_cookie") or "",
+                               retries=int(dyn.get("feed_retries", 4)),
+                               retry_delay=float(dyn.get("retry_delay", 2)), logger=self.log)
+        item = dc.fetch_detail(dyn_id)
+        d = parse_dynamic(item, default_name=(room or {}).get("up_name") or "UP")
+        kind = "video" if is_video_dynamic(d) else "dynamic"
+        text = self._dynamic_message_text(d, settings, kind)
+        png_out = None
+        if dyn.get("screenshot", True):
+            b = self._browser_resolver(settings)
+            if b:
+                tmp = None
+                try:
+                    png, tmp = shot_mod.render_dynamic_card(
+                        d, b, max_images=int(dyn.get("max_images", 4)), logger=self.log)
+                    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+                    shutil.copyfile(png, out_png)
+                    png_out = out_png
+                except Exception as e:
+                    self.log.warning("动态预览渲染失败：%s", e)
+                finally:
+                    if tmp:
+                        shutil.rmtree(tmp, ignore_errors=True)
+        return d, text, png_out
