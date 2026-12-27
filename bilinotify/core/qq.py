@@ -258,19 +258,19 @@ class QQClient:
             raise QQError("上传图片失败：响应中没有 file_info")
         return file_info
 
-    def _send_media(self, openid, file_info, content=""):
+    def _send_media(self, openid, file_info):
+        """msg_type=7 只读取 media 字段；文字必须另用 send_text 或 send_markdown。"""
         return self.api("/v2/groups/%s/messages" % openid, "POST", {
-            "content": content or "",
             "msg_type": 7,
             "media": {"file_info": file_info},
             "msg_seq": self.next_seq(),
         })
 
-    def send_cover(self, openid, image_url, content=""):
-        return self._send_media(openid, self._upload_url(openid, image_url), content)
+    def send_cover(self, openid, image_url):
+        return self._send_media(openid, self._upload_url(openid, image_url))
 
-    def send_image_data(self, openid, data, filename, content=""):
-        return self._send_media(openid, self._upload_data(openid, data, filename), content)
+    def send_image_data(self, openid, data, filename):
+        return self._send_media(openid, self._upload_data(openid, data, filename))
 
     # ---------------- 素材管理（Markdown 图片） ----------------
     def _media_put(self, presigned_url, data, content_type):

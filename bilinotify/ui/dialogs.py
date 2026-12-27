@@ -812,32 +812,11 @@ class TestDialog(QDialog):
     def _send_dynamic(self):
         b, g, r = (self.bot_combo.currentData(), self.group_combo.currentData(),
                    self.room_combo.currentData())
-        did = self.dyn_edit.text().strip()
+        did = self.dyn_edit.text().strip() or None
         btn = self._busy(self.btn_dyn)
 
         def work():
-            if did:
-                rec = did
-            else:
-                cfg = self.store.config_copy()
-                room = room_by_id(cfg, r)
-                s = cfg.get("settings") or {}
-                dyn = s.get("dynamics") or {}
-                uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
-                dc = bilibili.BiliDynamicClient(uid, cookie=dyn.get("bili_cookie") or "",
-                                                retries=int(dyn.get("feed_retries", 4)),
-                                                retry_delay=float(dyn.get("retry_delay", 2)),
-                                                logger=logger)
-                items = dc.fetch_feed()
-                parsed = [bilibili.parse_dynamic(x, default_name=room.get("up_name") or "UP")
-                          for x in items]
-                parsed = [p for p in parsed if p.get("id")]
-                if not parsed:
-                    raise RuntimeError("该 UP 主最近没有可用的动态")
-                rec = max(parsed, key=lambda p: (p.get("pub_ts", 0), bilibili.id_key(p)))
-                rec = rec.get("id")
-            self.engine.test_send_dynamic(b, g, r, rec)
-            return rec
+            return self.engine.test_send_dynamic(b, g, r, did)
 
         run_async(work, lambda rec: self._ok("动态卡片测试已发送，动态 ID：%s。" % rec),
                   self._err, busy=btn)

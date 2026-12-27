@@ -279,12 +279,15 @@ class NotificationEngine:
             self.log.debug("读取图片尺寸失败：%s", e)
             return None
 
-    def _send_tagged_markdown(self, client, openid, text, image_url="", image_data=None,
-                              filename="atall.png", alt="B站直播通知"):
-        """发送一条 Markdown：图片（可选）在上 → @全体 → 文案。
+    def _send_markdown_notice(self, client, openid, text, image_url="", image_data=None,
+                              filename="notice.png", alt="B站直播通知", at_all=False):
+        """发送一条 Markdown：图片在上 →（可选 @全体）→ 文案。
 
-        本地卡片先走素材管理换成 qqbot-media:// 引用，成功后删除素材释放额度；
-        公网图片直接引用；无图则发带 @全体 标记的文本消息。本方法只尝试一次。
+        注意：QQ 的 msg_type=7 只读取 media 字段，content 里的文字不会显示。
+        所以图文必须用 msg_type=2 的 Markdown。
+
+        本地图片先走素材管理换成 qqbot-media:// 引用，发送后删除素材释放额度；
+        公网图片直接引用；无图则发普通文本消息。本方法只尝试一次。
         """
         uploaded_id = None
         try:
@@ -299,17 +302,22 @@ class NotificationEngine:
                 blob = self._fetch_image_bytes(url)
                 size = self._image_size(blob) if blob else None
             if url:
-                content = self._markdown_image(alt, url, size) + "\n" + AT_ALL_TAG + "\n" + text
+                content = self._markdown_image(alt, url, size)
+                if at_all:
+                    content += "\n" + AT_ALL_TAG
+                content += "\n" + text
                 client.send_markdown(openid, content)
-            else:
+            elif at_all:
                 client.send_text(openid, AT_ALL_TAG + "\n" + text)
+            else:
+                client.send_text(openid, text)
             return True
         finally:
             if uploaded_id:
                 try:
                     client.delete_media_image(uploaded_id)
                 except Exception as e:
-                    self.log.debug("删除 @全体 素材失败（不影响已发送消息）：%s", e)
+                    self.log.debug("删除图文素材失败（不影响已发送消息）：%s", e)
 
     # ------------------------------------------------------------ pending（仅开播/下播）
     def _queue_pending(self, st, bot_id, event_key, text, cover_url, target):
@@ -360,7 +368,9 @@ class NotificationEngine:
         if combine and settings.get("send_cover", True) and cover:
             try:
                 retry_qq("补发合并封面+文案至 %s" % openid,
-                         lambda: client.send_cover(openid, cover, text),
+                         lambda: self._send_markdown_notice(
+                             client, openid, text, image_url=cover,
+                             alt="B站直播通知"),
                          attempts=2, logger=self.log)
                 return
             except Exception as e:
@@ -429,8 +439,9 @@ class NotificationEngine:
         if allow_at_all and self._claim_at_all(getattr(client, "bot_id", ""), openid, "open"):
             try:
                 if combine and use_cover:
-                    self._send_tagged_markdown(client, openid, text, image_url=cover_url,
-                                               alt="B站直播通知")
+                    self._send_markdown_notice(client, openid, text,
+                                               image_url=cover_url,
+                                               alt="B站直播通知", at_all=True)
                 else:
                     client.send_text(openid, AT_ALL_TAG + "\n" + text)
                 self.log.info("已发送带@全体开播提醒 -> %s", openid)
@@ -449,7 +460,9 @@ class NotificationEngine:
             if combine and use_cover:
                 try:
                     retry_qq("合并封面+文案至 %s" % openid,
-                             lambda: client.send_cover(openid, cover_url, text),
+                             lambda: self._send_markdown_notice(
+                                 client, openid, text, image_url=cover_url,
+                                 alt="B站直播通知"),
                              logger=self.log)
                     self.log.info("已发送合并封面+文案 -> %s", openid)
                     return True, None
@@ -675,10 +688,11 @@ class NotificationEngine:
         return ok
 
     def _send_dynamic(self, d, settings, client, targets, kind="dynamic", room=None):
-        """默认：每个群一条「卡片图/原图在上 + 文案在下」的 msg_type=7 消息。
+        """默认：每个群一条「图片在上 + 文案在下」的 Markdown 消息。
 
-        若该类通知启用 @全体 且本群今日额度可用，改发一条 Markdown 消息：
-        Markdown 图片 → @全体 → 文案。失败立即降级为不带 @ 的普通图文。
+        QQ 的 msg_type=7 只显示 media，不显示 content，故图文合一需要
+        msg_type=2。若该类通知启用 @全体 且本群今日额度可用，则在图片与
+        文案之间插入 @全体；失败立即降级为不带 @ 的普通图文。
         """
         if not settings.get("combine_media_text", True):
             return self._send_dynamic_legacy(d, settings, client, targets, kind=kind, room=room)
@@ -714,9 +728,10 @@ class NotificationEngine:
                         img_url = ""
                         if not data and d.get("images"):
                             img_url = d["images"][0]
-                        self._send_tagged_markdown(
+                        self._send_markdown_notice(
                             client, openid, text, image_url=img_url, image_data=data,
-                            filename="dynamic_%s.png" % d.get("id"), alt="B站动态")
+                            filename="dynamic_%s.png" % d.get("id"), alt="B站动态",
+                            at_all=True)
                         self.log.info("已发送带@全体%s提醒 -> %s（%s）",
                                       "新视频" if kind == "video" else "动态",
                                       openid, d.get("id"))
@@ -727,13 +742,17 @@ class NotificationEngine:
                 try:
                     if data:
                         retry_qq("动态卡片+文案至 %s" % openid,
-                                 lambda: client.send_image_data(
-                                     openid, data, "dynamic_%s.png" % d.get("id"), text),
+                                 lambda: self._send_markdown_notice(
+                                     client, openid, text, image_data=data,
+                                     filename="dynamic_%s.png" % d.get("id"),
+                                     alt="B站动态"),
                                  attempts=2, logger=self.log)
                         self.log.info("已发送合并动态卡片+文案 -> %s（%s）", openid, d.get("id"))
                     elif d.get("images"):
                         retry_qq("动态原图+文案至 %s" % openid,
-                                 lambda: client.send_cover(openid, d["images"][0], text),
+                                 lambda: self._send_markdown_notice(
+                                     client, openid, text,
+                                     image_url=d["images"][0], alt="B站动态"),
                                  attempts=2, logger=self.log)
                         self.log.info("已发送合并动态原图+文案 -> %s（%s）", openid, d.get("id"))
                     else:
@@ -952,7 +971,38 @@ class NotificationEngine:
             raise err or RuntimeError("发送失败")
         return True
 
-    def test_send_dynamic(self, bot_id, group_id, room_id, dyn_id):
+    def _dynamic_for_test(self, dc, room, dyn_id):
+        """从 feed 找测试动态；feed 找不到时才回退 detail。
+
+        B 站 detail 接口近期常返回 -352，而动态本身在 feed 中；
+        真实轮询也使用 feed，因此测试应优先走同一条数据链路。
+        """
+        name = room.get("up_name") or "UP"
+        wanted = str(dyn_id or "").strip()
+        items = dc.fetch_feed()
+        parsed = [parse_dynamic(x, default_name=name) for x in items]
+        parsed = [p for p in parsed if p.get("id")]
+        if not wanted:
+            if not parsed:
+                raise RuntimeError("该 UP 主最近没有可用的动态")
+            return max(parsed, key=lambda p: (p.get("pub_ts", 0), id_key(p)))
+        for p in parsed:
+            if str(p.get("id")) == wanted:
+                return p
+        try:
+            item = dc.fetch_detail(wanted)
+        except Exception as e:
+            self.log.warning("dynamic detail fallback failed for %s: %s", wanted, e)
+            raise RuntimeError(
+                "未在该 UP 主最近的动态中找到 ID %s，B 站详情接口也未返回可用的动态（%s）。"
+                "请留空动态 ID 使用最近一条动态。" % (wanted, e)
+            ) from e
+        d = parse_dynamic(item, default_name=name)
+        if not d.get("id"):
+            raise RuntimeError("B 站返回了空动态，请稍后重试。")
+        return d
+
+    def test_send_dynamic(self, bot_id, group_id, room_id, dyn_id=None):
         cfg = copy.deepcopy(self.store.config)
         g = group_by_id(cfg, group_id)
         room = room_by_id(cfg, room_id)
@@ -964,8 +1014,7 @@ class NotificationEngine:
         dc = BiliDynamicClient(uid, cookie=dyn.get("bili_cookie") or "",
                                retries=int(dyn.get("feed_retries", 4)),
                                retry_delay=float(dyn.get("retry_delay", 2)), logger=self.log)
-        item = dc.fetch_detail(dyn_id)
-        d = parse_dynamic(item, default_name=room.get("up_name") or "UP")
+        d = self._dynamic_for_test(dc, room, dyn_id)
         kind = "video" if is_video_dynamic(d) else "dynamic"
         text = "【测试】\n" + self._dynamic_message_text(d, settings, kind)
         c = self._client_for(bot_id)
@@ -984,9 +1033,12 @@ class NotificationEngine:
                     self.log.warning("测试动态卡片截图失败：%s", e)
             if png:
                 data = open(png, "rb").read()
-                c.send_image_data(g["openid"], data, "dynamic_%s.png" % d.get("id"), text)
+                self._send_markdown_notice(
+                    c, g["openid"], text, image_data=data,
+                    filename="dynamic_%s.png" % d.get("id"), alt="B站动态")
             elif d.get("images"):
-                c.send_cover(g["openid"], d["images"][0], text)
+                self._send_markdown_notice(
+                    c, g["openid"], text, image_url=d["images"][0], alt="B站动态")
             else:
                 c.send_text(g["openid"], text)
             return d.get("id") or str(dyn_id)
@@ -1008,8 +1060,7 @@ class NotificationEngine:
         dc = BiliDynamicClient(uid or 1, cookie=dyn.get("bili_cookie") or "",
                                retries=int(dyn.get("feed_retries", 4)),
                                retry_delay=float(dyn.get("retry_delay", 2)), logger=self.log)
-        item = dc.fetch_detail(dyn_id)
-        d = parse_dynamic(item, default_name=(room or {}).get("up_name") or "UP")
+        d = self._dynamic_for_test(dc, room or {}, dyn_id)
         kind = "video" if is_video_dynamic(d) else "dynamic"
         text = self._dynamic_message_text(d, settings, kind)
         png_out = None

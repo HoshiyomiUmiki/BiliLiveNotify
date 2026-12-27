@@ -54,6 +54,7 @@ class FakeClient:
         self.fail_cover = set()
         self.fail_text = set()
         self.fail_image = set()
+        self.fail_markdown = set()
 
     def send_text(self, openid, content):
         if openid in self.fail_text:
@@ -61,19 +62,21 @@ class FakeClient:
         self.calls.append(("text", openid, content))
         return {"id": "t"}
 
-    def send_cover(self, openid, image_url, content=""):
+    def send_cover(self, openid, image_url):
         if openid in self.fail_cover:
             raise TransientError("cover dns")
-        self.calls.append(("cover", openid, image_url, content))
+        self.calls.append(("cover", openid, image_url))
         return {"id": "c"}
 
-    def send_image_data(self, openid, data, filename, content=""):
+    def send_image_data(self, openid, data, filename):
         if openid in self.fail_image:
             raise TransientError("image dns")
-        self.calls.append(("image", openid, filename, content))
+        self.calls.append(("image", openid, filename))
         return {"id": "i"}
 
     def send_markdown(self, openid, content):
+        if openid in self.fail_markdown:
+            raise TransientError("markdown dns")
         self.calls.append(("markdown", openid, content))
         return {"id": "m"}
 
@@ -242,7 +245,7 @@ class QQTests(unittest.TestCase):
             c2 = QQClient("b2", "1002", "s2")
             c1.send_text("OPEN1", "hello")
             c2.send_text("OPEN3", "yo")
-            c1.send_cover("OPEN1", "https://example.com/a.png", "caption")
+            c1.send_cover("OPEN1", "https://example.com/a.png")
         token_calls = [c for c in calls if c["url"] == qq.TOKEN_URL]
         self.assertEqual([c["body"]["appId"] for c in token_calls], ["1001", "1002"])
         msg1 = [c for c in calls if c["url"].endswith("/v2/groups/OPEN1/messages")][0]
@@ -253,7 +256,7 @@ class QQTests(unittest.TestCase):
         self.assertEqual(msg2["appid"], "1002")
         self.assertEqual(msg2["body"]["content"], "yo")
         media = [c for c in calls if c["url"].endswith("/messages") and c["body"].get("msg_type") == 7][0]
-        self.assertEqual(media["body"]["content"], "caption")
+        self.assertNotIn("content", media["body"])
         self.assertEqual(media["body"]["media"]["file_info"], "FILE")
         self.assertIn("msg_seq", media["body"])
 
@@ -332,6 +335,7 @@ class EngineTests(unittest.TestCase):
         cfg = make_cfg()
         store = DummyStore(cfg)
         eng = NotificationEngine(store, room_fetcher=fetch, logger=FakeLog())
+        eng._fetch_image_bytes = lambda *a, **k: None
         fake1, fake2 = FakeClient("b1"), FakeClient("b2")
         eng._clients = {"b1": fake1, "b2": fake2}
         return eng, fake1, fake2
@@ -349,17 +353,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(f1.calls + f2.calls, [])
         self.assertEqual(eng.store.state["rooms"]["r1"]["live_status"], 0)
 
-        # Offline -> live: one combined cover+text message per group, via bot1 only.
+        # Offline -> live: one combined image+text Markdown message per group, via bot1 only.
         info["12345"].update(live_status=1, title="开播标题", user_cover="https://i/cover.jpg",
                              live_time="2026-12-26 12:00:00")
         eng._poll_live(r1, cfg)
-        covers = [c for c in f1.calls if c[0] == "cover"]
-        self.assertEqual([(c[1], c[3].splitlines()[0]) for c in covers],
-                         [("OPEN1", "【开播提醒】UP-A 开播啦~"),
-                          ("OPEN2", "【开播提醒】UP-A 开播啦~")])
+        mds = [c for c in f1.calls if c[0] == "markdown"]
+        self.assertEqual([c[1] for c in mds], ["OPEN1", "OPEN2"])
+        for _, _, content in mds:
+            self.assertTrue(content.startswith("![B站直播通知"))
+            self.assertIn("【开播提醒】UP-A 开播啦~", content)
         self.assertEqual(f2.calls, [])
-        self.assertIn("开播标题", covers[0][3])
-        self.assertIn("https://live.bilibili.com/12345", covers[0][3])
+        self.assertIn("开播标题", mds[0][2])
+        self.assertIn("https://live.bilibili.com/12345", mds[0][2])
         self.assertEqual(eng.store.state["rooms"]["r1"]["live_status"], 1)
         self.assertEqual(eng.store.state["rooms"]["r1"]["started_at"], "2026-12-26 12:00:00")
 
@@ -391,7 +396,7 @@ class EngineTests(unittest.TestCase):
         cfg = eng.config
         r1 = room_of(eng, "r1")
         eng._poll_live(r1, cfg)                    # baseline live_status=0
-        f1.fail_cover.add("OPEN1")
+        f1.fail_markdown.add("OPEN1")
         f1.fail_text.add("OPEN1")
         info["12345"].update(live_status=1, title="仅群2成功", user_cover="https://i/c.jpg")
         patched = lambda desc, fn, attempts=3, delay=1.0, logger=None: fn()
@@ -403,18 +408,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(st["pending"][0]["openid"], "OPEN1")
         self.assertEqual(st["pending"][0]["key"], "open")
         self.assertEqual(st["pending"][0]["bot_id"], "b1")
-        self.assertEqual([c[1] for c in f1.calls if c[0] == "cover"], ["OPEN2"])
+        self.assertEqual([c[1] for c in f1.calls if c[0] == "markdown"], ["OPEN2"])
 
         # Once DNS comes back, the failed group gets exactly one delayed copy.
-        f1.fail_cover.clear()
+        f1.fail_markdown.clear()
         f1.fail_text.clear()
         with mock.patch.object(engine_mod, "retry_qq", side_effect=patched):
             sent = eng._flush_pending(r1, cfg)
         self.assertEqual(sent, 1)
         self.assertEqual(eng.store.state["rooms"]["r1"]["pending"], [])
-        retry_cover = [c for c in f1.calls if c[0] == "cover" and c[1] == "OPEN1"]
-        self.assertEqual(len(retry_cover), 1)
-        self.assertIn("仅群2成功", retry_cover[0][3])
+        retry_md = [c for c in f1.calls if c[0] == "markdown" and c[1] == "OPEN1"]
+        self.assertEqual(len(retry_md), 1)
+        self.assertIn("仅群2成功", retry_md[0][2])
 
     def test_all_groups_failed_keeps_live_status_for_next_poll(self):
         info = {"12345": {"live_status": 0, "title": "", "user_cover": ""}}
@@ -422,7 +427,7 @@ class EngineTests(unittest.TestCase):
         cfg = eng.config
         r1 = room_of(eng, "r1")
         eng._poll_live(r1, cfg)
-        f1.fail_cover.update(["OPEN1", "OPEN2"])
+        f1.fail_markdown.update(["OPEN1", "OPEN2"])
         f1.fail_text.update(["OPEN1", "OPEN2"])
         info["12345"].update(live_status=1, title="全失败", user_cover="https://i/d.jpg")
         patched = lambda desc, fn, attempts=3, delay=1.0, logger=None: fn()
@@ -451,9 +456,9 @@ class EngineTests(unittest.TestCase):
         patched = lambda desc, fn, attempts=3, delay=1.0, logger=None: fn()
         with mock.patch.object(engine_mod, "retry_qq", side_effect=patched):
             eng._poll_dynamic(r1, cfg)
-        covers = [c for c in f1.calls if c[0] == "cover"]
-        self.assertEqual([c[1] for c in covers], ["OPEN1", "OPEN2"])
-        self.assertIn("https://t.bilibili.com/203", covers[0][3])
+        mds = [c for c in f1.calls if c[0] == "markdown"]
+        self.assertEqual([c[1] for c in mds], ["OPEN1", "OPEN2"])
+        self.assertIn("https://t.bilibili.com/203", mds[0][2])
         self.assertEqual(st["dynamics"]["last_id"], "203")
         self.assertEqual(st["dynamics"]["last_pub_ts"], 202)
         self.assertTrue(bilibili.is_live_rcmd({"type": "DYNAMIC_TYPE_LIVE_RCMD"}))
@@ -489,7 +494,10 @@ class EngineTests(unittest.TestCase):
             cfg["settings"], allow_at_all=True)
         self.assertTrue(ok)
         self.assertIsNone(err)
-        self.assertEqual(f1.calls, [("cover", "OPEN1", "https://i/at.jpg", "第二次")])
+        self.assertEqual(len(f1.calls), 1)
+        self.assertEqual(f1.calls[0][0], "markdown")
+        self.assertNotIn("<qqbot-at-everyone />", f1.calls[0][2])
+        self.assertIn("第二次", f1.calls[0][2])
 
     def test_at_all_dynamic_markdown(self):
         eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
@@ -515,6 +523,34 @@ class EngineTests(unittest.TestCase):
             self.assertIn("https://t.bilibili.com/401", content)
         self.assertEqual(eng.store.state["rooms"]["r1"]["dynamics"]["last_id"], "401")
 
+    def test_markdown_notice_uploads_card_and_cleans_up(self):
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        ok = eng._send_markdown_notice(
+            f1, "OPEN1", "【动态提醒】正文", image_data=b"\x89PNG\r\n\x1a\n" + b"x" * 32,
+            filename="x.png", alt="B站动态")
+        self.assertTrue(ok)
+        self.assertEqual(f1.uploads[0][0], "x.png")
+        self.assertEqual(f1.deleted_media, ["img-1"])
+        kind, openid, content = f1.calls[-1]
+        self.assertEqual((kind, openid), ("markdown", "OPEN1"))
+        self.assertIn("qqbot-media://image/v1/img-1", content)
+        self.assertIn("【动态提醒】正文", content)
+        self.assertTrue(content.startswith("![B站动态"))
+        self.assertNotIn("<qqbot-at-everyone />", content)
+
+        ok = eng._send_markdown_notice(
+            f1, "OPEN1", "带全体", image_data=b"\x89PNG\r\n\x1a\n" + b"x" * 32,
+            alt="B站直播通知", at_all=True)
+        self.assertTrue(ok)
+        self.assertIn("<qqbot-at-everyone />", f1.calls[-1][2])
+        self.assertLess(f1.calls[-1][2].index("<qqbot-at-everyone />"),
+                        f1.calls[-1][2].index("带全体"))
+        self.assertEqual(len(f1.deleted_media), 2)
+
+        ok = eng._send_markdown_notice(f1, "OPEN1", "无图文案", at_all=True)
+        self.assertTrue(ok)
+        self.assertEqual(f1.calls[-1], ("text", "OPEN1", "<qqbot-at-everyone />\n无图文案"))
+
     def test_video_dynamic_uses_video_template_and_respects_toggle(self):
         eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
         cfg = eng.config
@@ -530,12 +566,12 @@ class EngineTests(unittest.TestCase):
 
         eng._dyn_clients["r1"] = FakeDyn()
         eng._poll_dynamic(r1, cfg)
-        covers = [c for c in f1.calls if c[0] == "cover"]
-        self.assertEqual([c[1] for c in covers], ["OPEN1", "OPEN2"])
-        self.assertIn("【新视频提醒】", covers[0][3])
-        self.assertIn("新视频标题", covers[0][3])
-        self.assertIn("https://www.bilibili.com/video/BV1xx", covers[0][3])
-        self.assertNotIn("【动态提醒】", covers[0][3])
+        mds = [c for c in f1.calls if c[0] == "markdown"]
+        self.assertEqual([c[1] for c in mds], ["OPEN1", "OPEN2"])
+        self.assertIn("【新视频提醒】", mds[0][2])
+        self.assertIn("新视频标题", mds[0][2])
+        self.assertIn("https://www.bilibili.com/video/BV1xx", mds[0][2])
+        self.assertNotIn("【动态提醒】", mds[0][2])
         self.assertEqual(st["dynamics"]["last_id"], "301")
         # Turn only the video category off: AV is skipped, state advances, normal DYNAMIC still sends.
         f1.calls.clear()
@@ -547,8 +583,60 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(st["dynamics"]["last_id"], "302")
         feed[:] = [dynamic_item("303", 400)]
         eng._poll_dynamic(r1, cfg)
-        self.assertTrue(any(c[0] == "cover" for c in f1.calls))
+        self.assertTrue(any(c[0] == "markdown" for c in f1.calls))
         self.assertEqual(st["dynamics"]["last_id"], "303")
+
+    def test_test_send_dynamic_uses_feed_and_auto_picks_latest(self):
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        feed = [dynamic_item("501", 100), dynamic_item("502", 200)]
+
+        class FakeDyn:
+            def __init__(self, *a, **k):
+                self.detail_calls = []
+            def fetch_feed(self):
+                return feed
+            def fetch_detail(self, dyn_id):
+                self.detail_calls.append(dyn_id)
+                raise AssertionError("detail should not be used for a feed hit")
+
+        fd = FakeDyn()
+        with mock.patch.object(engine_mod, "BiliDynamicClient", return_value=fd):
+            got = eng.test_send_dynamic("b1", "g1", "r1", "501")
+            self.assertEqual(got, "501")
+            self.assertEqual(fd.detail_calls, [])
+            self.assertTrue(any(c[0] == "markdown" and "【测试】" in c[2] for c in f1.calls))
+            f1.calls.clear()
+            got2 = eng.test_send_dynamic("b1", "g1", "r1")
+            self.assertEqual(got2, "502")
+            self.assertEqual(fd.detail_calls, [])
+
+    def test_test_send_dynamic_detail_fallback_and_352_error(self):
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        feed = [dynamic_item("501", 100)]
+
+        class FakeDyn:
+            def __init__(self, *a, **k):
+                self.detail_calls = []
+            def fetch_feed(self):
+                return feed
+            def fetch_detail(self, dyn_id):
+                self.detail_calls.append(dyn_id)
+                if str(dyn_id) == "999":
+                    return dynamic_item("999", 300)
+                raise bilibili.BiliError("detail code=-352 msg=-352")
+
+        fd = FakeDyn()
+        with mock.patch.object(engine_mod, "BiliDynamicClient", return_value=fd):
+            self.assertEqual(eng.test_send_dynamic("b1", "g1", "r1", "999"), "999")
+            self.assertEqual(fd.detail_calls, ["999"])
+            sent_before = len(f1.calls)
+            with self.assertRaises(RuntimeError) as cm:
+                eng.test_send_dynamic("b1", "g1", "r1", "777")
+            self.assertEqual(fd.detail_calls, ["999", "777"])
+            self.assertEqual(len(f1.calls), sent_before)
+            self.assertIn("详情接口", str(cm.exception))
+            self.assertIn("-352", str(cm.exception))
+            self.assertIn("留空", str(cm.exception))
 
 
 class LegacyAndBrowserTests(unittest.TestCase):
