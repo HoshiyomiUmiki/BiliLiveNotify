@@ -11,15 +11,18 @@ import shutil
 import threading
 import time
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import bilibili, browser as browser_mod, screenshot as shot_mod
 from .bilibili import (BiliDynamicClient, BiliRisk, dynamic_text, fmt_duration,
-                       id_key, is_live_rcmd, is_video_dynamic, parse_dynamic, video_text)
+                       BiliFeedError, id_key, is_live_rcmd, is_video_dynamic,
+                       parse_dynamic, video_text)
 from .logutil import get_logger
 from .models import (active_rooms, bot_by_id, effective_at_all, group_by_id, room_by_id,
                      room_state, target_groups)
-from .qq import QQClient, TransientError, retry_qq
+from .qq import QQClient, QQHTTPError, TransientError, retry_qq
+from .textsafe import escape_markdown, safe_format, strip_at_all
 
 PENDING_MAX_AGE = 300
 PENDING_MAX_ATTEMPTS = 30
@@ -38,6 +41,9 @@ class NotificationEngine:
             lambda settings: browser_mod.resolve_browser(settings.get("browser") or {}))
         self._lock = threading.RLock()
         self._state_lock = store._lock
+        self._pending_lock = threading.RLock()
+        self._flush_lock = threading.Lock()
+        self._at_all_reserved = set()
         self.config = copy.deepcopy(store.config)
         self._clients = {}
         self._dyn_clients = {}
@@ -206,9 +212,9 @@ class NotificationEngine:
     @staticmethod
     def _text_from_template(template, fallback, **values):
         try:
-            return template.format(**values)
+            return strip_at_all(safe_format(template, values))
         except Exception:
-            return fallback
+            return strip_at_all(escape_markdown(fallback))
 
     def _save_state(self):
         # 调用方应处于 self._state_lock（store._lock，可重入）
@@ -221,27 +227,79 @@ class NotificationEngine:
         return datetime.now(AT_ALL_TZ).strftime("%Y%m%d")
 
     def _claim_at_all(self, bot_id, openid, kind):
-        """发送前占用某机器人某群当天的 @全体额度。返回 False 表示今日不可再用。"""
+        """发送前在内存中预留某机器人某群当天的 @全体名额。
+
+        只有消息发送成功（或结果不确定）才写入 state 的已用日期；发送前
+        就失败会 release，不消耗额度。返回 False 表示今日不可再用。
+        """
         if not bot_id or not openid:
             return False
         today = self._at_all_day()
-        with self._state_lock:
-            usage = self.store.state.setdefault("at_all_usage", {})
-            if not isinstance(usage, dict):
-                usage = {}
-                self.store.state["at_all_usage"] = usage
-            bot_usage = usage.setdefault(str(bot_id), {})
-            if not isinstance(bot_usage, dict):
-                bot_usage = {}
-                usage[str(bot_id)] = bot_usage
-            if str(bot_usage.get(openid) or "") == today:
+        key = (str(bot_id), str(openid))
+        with self._lock:
+            with self._state_lock:
+                usage = self.store.state.setdefault("at_all_usage", {})
+                if not isinstance(usage, dict):
+                    usage = {}
+                    self.store.state["at_all_usage"] = usage
+                bot_usage = usage.setdefault(str(bot_id), {})
+                if not isinstance(bot_usage, dict):
+                    bot_usage = {}
+                    usage[str(bot_id)] = bot_usage
+                if str(bot_usage.get(openid) or "") == today:
+                    self.log.info("@全体跳过（今日已用）：bot=%s group=%s kind=%s",
+                                  bot_id, openid, kind)
+                    return False
+            if key in self._at_all_reserved:
                 self.log.info("@全体跳过（今日已用）：bot=%s group=%s kind=%s",
                               bot_id, openid, kind)
                 return False
-            bot_usage[openid] = today
-            self._save_state()
-        self.log.info("@全体额度已占用：bot=%s group=%s kind=%s day=%s",
+            self._at_all_reserved.add(key)
+        self.log.info("@全体额度已预留：bot=%s group=%s kind=%s day=%s",
                       bot_id, openid, kind, today)
+        return True
+
+    def _commit_at_all(self, bot_id, openid, kind):
+        """发送成功/结果不确定：把当天的已用日期写入 state。"""
+        key = (str(bot_id), str(openid))
+        today = self._at_all_day()
+        with self._lock:
+            self._at_all_reserved.discard(key)
+            with self._state_lock:
+                usage = self.store.state.setdefault("at_all_usage", {})
+                if not isinstance(usage, dict):
+                    usage = {}
+                    self.store.state["at_all_usage"] = usage
+                bot_usage = usage.setdefault(str(bot_id), {})
+                if not isinstance(bot_usage, dict):
+                    bot_usage = {}
+                    usage[str(bot_id)] = bot_usage
+                bot_usage[openid] = today
+                self._save_state()
+        self.log.info("@全体额度已使用：bot=%s group=%s kind=%s day=%s",
+                      bot_id, openid, kind, today)
+
+    def _release_at_all(self, bot_id, openid, kind):
+        """消息在真正发出前失败：释放内存预留，不写已用日期。"""
+        with self._lock:
+            self._at_all_reserved.discard((str(bot_id), str(openid)))
+        self.log.info("@全体额度已释放（消息未发出）：bot=%s group=%s kind=%s",
+                      bot_id, openid, kind)
+
+    @staticmethod
+    def _at_all_error_keeps_quota(exc):
+        """发送调用抛错后是否仍需记为已用。
+
+        HTTP 4xx 明确拒绝（429/408/425 除外）视为未发出；网络错误、超时
+        或 5xx 等结果不确定，宁可不重复 @所有人，也不冒超发风险。
+        """
+        if isinstance(exc, QQHTTPError):
+            try:
+                status = int(getattr(exc, "status", 0) or 0)
+            except (TypeError, ValueError):
+                return True
+            if 400 <= status < 500:
+                return status in (408, 425, 429)
         return True
 
     @staticmethod
@@ -280,7 +338,8 @@ class NotificationEngine:
             return None
 
     def _send_markdown_notice(self, client, openid, text, image_url="", image_data=None,
-                              filename="notice.png", alt="B站直播通知", at_all=False):
+                              filename="notice.png", alt="B站直播通知", at_all=False,
+                              on_send_attempt=None):
         """发送一条 Markdown：图片在上 →（可选 @全体）→ 文案。
 
         注意：QQ 的 msg_type=7 只读取 media 字段，content 里的文字不会显示。
@@ -289,6 +348,7 @@ class NotificationEngine:
         本地图片先走素材管理换成 qqbot-media:// 引用，发送后删除素材释放额度；
         公网图片直接引用；无图则发普通文本消息。本方法只尝试一次。
         """
+        text = strip_at_all(text)
         uploaded_id = None
         try:
             url = image_url or ""
@@ -306,10 +366,16 @@ class NotificationEngine:
                 if at_all:
                     content += "\n" + AT_ALL_TAG
                 content += "\n" + text
+                if on_send_attempt:
+                    on_send_attempt()
                 client.send_markdown(openid, content)
             elif at_all:
+                if on_send_attempt:
+                    on_send_attempt()
                 client.send_text(openid, AT_ALL_TAG + "\n" + text)
             else:
+                if on_send_attempt:
+                    on_send_attempt()
                 client.send_text(openid, text)
             return True
         finally:
@@ -320,9 +386,10 @@ class NotificationEngine:
                     self.log.debug("删除图文素材失败（不影响已发送消息）：%s", e)
 
     # ------------------------------------------------------------ pending（仅开播/下播）
-    def _queue_pending(self, st, bot_id, event_key, text, cover_url, target):
+    def _queue_pending(self, room_id, bot_id, event_key, text, cover_url, target):
         now = time.time()
         item = {
+            "_pid": uuid.uuid4().hex,
             "bot_id": bot_id,
             "key": event_key,
             "openid": target.get("openid"),
@@ -334,18 +401,21 @@ class NotificationEngine:
             "expires": now + PENDING_MAX_AGE,
             "attempts": 0,
         }
-        pending = st.get("pending")
-        if not isinstance(pending, list):
-            pending = []
-        for i, old in enumerate(pending):
-            if (isinstance(old, dict) and old.get("key") == event_key
-                    and old.get("openid") == item["openid"]):
-                pending[i] = item
-                break
-        else:
-            pending.append(item)
-        st["pending"] = pending
-        self._save_state()
+        with self._pending_lock:
+            with self._state_lock:
+                st = room_state(self.store.state, room_id)
+                pending = st.get("pending")
+                if not isinstance(pending, list):
+                    pending = []
+                for i, old in enumerate(pending):
+                    if (isinstance(old, dict) and old.get("key") == event_key
+                            and old.get("openid") == item["openid"]):
+                        pending[i] = item
+                        break
+                else:
+                    pending.append(item)
+                st["pending"] = pending
+                self._save_state()
         self.log.warning("已把失败群加入延迟补发队列：key=%s group=%s（%ss内重试）",
                          event_key, item["name"], PENDING_MAX_AGE)
 
@@ -381,69 +451,105 @@ class NotificationEngine:
     def _flush_pending(self, room, cfg):
         rid = room["id"]
         bot_id = room.get("bot_id")
-        with self._state_lock:
-            st = room_state(self.store.state, rid)
-            pending = copy.deepcopy(st.get("pending") or [])
-        if not pending:
+        # 只允许一个线程补发；另一个线程的入队不会被旧快照覆盖（见下方按
+        # _pid 更新，而不是整体替换 st["pending"]）。
+        if not self._flush_lock.acquire(blocking=False):
             return 0
-        client = self._client_for(bot_id)
-        if not client:
-            return 0
-        settings = cfg["settings"]
-        now = time.time()
-        keep = []
-        sent = 0
-        changed = False
-        for item in pending:
-            if not isinstance(item, dict) or not item.get("openid"):
-                changed = True
-                continue
-            if item.get("bot_id") and item.get("bot_id") != bot_id:
-                changed = True
-                self.log.warning("丢弃属于其它机器人的补发项：%s", item.get("name"))
-                continue
-            name = item.get("name") or item.get("openid")
-            if now >= float(item.get("expires") or 0):
-                self.log.warning("补发已过期：key=%s group=%s", item.get("key"), name)
-                changed = True
-                continue
-            if int(item.get("attempts") or 0) >= PENDING_MAX_ATTEMPTS:
-                self.log.warning("补发达到上限 %s 次：group=%s", PENDING_MAX_ATTEMPTS, name)
-                changed = True
-                continue
-            try:
-                self._send_pending_item(client, item, settings)
-                sent += 1
-                changed = True
-                self.log.info("补发成功：key=%s group=%s", item.get("key"), name)
-            except Exception as e:
-                item["attempts"] = int(item.get("attempts") or 0) + 1
-                keep.append(item)
-                changed = True
-                self.log.warning("补发失败：key=%s group=%s attempts=%s/%s：%s",
-                                 item.get("key"), name, item["attempts"],
-                                 PENDING_MAX_ATTEMPTS, e)
-        if changed:
+        try:
             with self._state_lock:
                 st = room_state(self.store.state, rid)
-                st["pending"] = keep
-                self._save_state()
-        return sent
+                raw = st.get("pending")
+                if not isinstance(raw, list):
+                    raw = []
+                dirty = False
+                for it in raw:
+                    if isinstance(it, dict) and not it.get("_pid"):
+                        it["_pid"] = uuid.uuid4().hex
+                        dirty = True
+                pending = copy.deepcopy(raw)
+            if not pending:
+                return 0
+            client = self._client_for(bot_id)
+            if not client:
+                return 0
+            settings = cfg["settings"]
+            now = time.time()
+            handled = set()       # 已成功/已过期/无效：补发结束后删除
+            attempts = {}         # 仍保留的失败项：更新尝试次数
+            sent = 0
+            for item in pending:
+                pid = item.get("_pid") if isinstance(item, dict) else None
+                if not isinstance(item, dict) or not item.get("openid"):
+                    if pid:
+                        handled.add(pid)
+                    continue
+                if item.get("bot_id") and item.get("bot_id") != bot_id:
+                    self.log.warning("丢弃属于其它机器人的补发项：%s", item.get("name"))
+                    handled.add(pid)
+                    continue
+                name = item.get("name") or item.get("openid")
+                if now >= float(item.get("expires") or 0):
+                    self.log.warning("补发已过期：key=%s group=%s", item.get("key"), name)
+                    handled.add(pid)
+                    continue
+                if int(item.get("attempts") or 0) >= PENDING_MAX_ATTEMPTS:
+                    self.log.warning("补发达到上限 %s 次：group=%s", PENDING_MAX_ATTEMPTS, name)
+                    handled.add(pid)
+                    continue
+                try:
+                    self._send_pending_item(client, item, settings)
+                    sent += 1
+                    handled.add(pid)
+                    self.log.info("补发成功：key=%s group=%s", item.get("key"), name)
+                except Exception as e:
+                    attempts[pid] = int(item.get("attempts") or 0) + 1
+                    self.log.warning("补发失败：key=%s group=%s attempts=%s/%s：%s",
+                                     item.get("key"), name, attempts[pid],
+                                     PENDING_MAX_ATTEMPTS, e)
+            if handled or attempts or dirty:
+                with self._state_lock:
+                    st = room_state(self.store.state, rid)
+                    current = st.get("pending")
+                    if not isinstance(current, list):
+                        current = []
+                    new = []
+                    for it in current:
+                        if isinstance(it, dict) and it.get("_pid") in handled:
+                            continue
+                        if isinstance(it, dict) and it.get("_pid") in attempts:
+                            it["attempts"] = attempts[it.get("_pid")]
+                        new.append(it)
+                    st["pending"] = new
+                    self._save_state()
+            return sent
+        finally:
+            self._flush_lock.release()
 
     # ------------------------------------------------------------ 开播/下播发送
     def _send_live_group(self, client, target, text, cover_url, settings, allow_at_all=False):
         openid = target.get("openid")
+        bot_id = getattr(client, "bot_id", "")
+        text = strip_at_all(text)
         combine = bool(settings.get("combine_media_text", True))
         use_cover = bool(settings.get("send_cover", True)) and bool(cover_url)
         err = None
-        if allow_at_all and self._claim_at_all(getattr(client, "bot_id", ""), openid, "open"):
+        if allow_at_all and self._claim_at_all(bot_id, openid, "open"):
+            at_attempted = False
+
+            def _mark_attempt():
+                nonlocal at_attempted
+                at_attempted = True
+
             try:
                 if combine and use_cover:
                     self._send_markdown_notice(client, openid, text,
                                                image_url=cover_url,
-                                               alt="B站直播通知", at_all=True)
+                                               alt="B站直播通知", at_all=True,
+                                               on_send_attempt=_mark_attempt)
                 else:
+                    _mark_attempt()
                     client.send_text(openid, AT_ALL_TAG + "\n" + text)
+                self._commit_at_all(bot_id, openid, "open")
                 self.log.info("已发送带@全体开播提醒 -> %s", openid)
                 if (not combine) and use_cover:
                     try:
@@ -454,6 +560,10 @@ class NotificationEngine:
                         self.log.warning("旧版封面发送失败（%s）：%s", openid, e)
                 return True, None
             except Exception as e:
+                if at_attempted and self._at_all_error_keeps_quota(e):
+                    self._commit_at_all(bot_id, openid, "open")
+                else:
+                    self._release_at_all(bot_id, openid, "open")
                 self.log.warning("@全体开播提醒到 %s 发送失败，降级为不带@的普通消息：%s",
                                  openid, e)
         try:
@@ -523,7 +633,7 @@ class NotificationEngine:
         if ok > 0 and failed:
             for target, err in failed:
                 if isinstance(err, TransientError):
-                    self._queue_pending(st, bot_id, event_key, text, cover or "", target)
+                    self._queue_pending(room["id"], bot_id, event_key, text, cover or "", target)
         return ok
 
     # ------------------------------------------------------------ 直播轮询
@@ -632,38 +742,51 @@ class NotificationEngine:
         return dynamic_text(d, templates.get("dynamic") or "")
 
     def _send_dynamic_legacy(self, d, settings, client, targets, kind="dynamic", room=None):
-        text = self._dynamic_message_text(d, settings, kind)
+        text = strip_at_all(self._dynamic_message_text(d, settings, kind))
         allow_at = bool(room) and effective_at_all(settings, room, kind)
         ok = 0
+        ok_targets = []
+        failed = []
+        bot_id = getattr(client, "bot_id", "")
         for g in targets:
             openid = g.get("openid")
             if not openid:
                 continue
-            if allow_at and self._claim_at_all(getattr(client, "bot_id", ""), openid, kind):
+            if allow_at and self._claim_at_all(bot_id, openid, kind):
+                at_attempted = False
                 try:
+                    at_attempted = True
                     client.send_text(openid, AT_ALL_TAG + "\n" + text)
+                    self._commit_at_all(bot_id, openid, kind)
                     self.log.info("旧版带@全体%s文字已发送 -> %s（%s）",
                                   "新视频" if kind == "video" else "动态", openid, d.get("id"))
                     ok += 1
+                    ok_targets.append(g)
                     continue
                 except Exception as e:
+                    if at_attempted and self._at_all_error_keeps_quota(e):
+                        self._commit_at_all(bot_id, openid, kind)
+                    else:
+                        self._release_at_all(bot_id, openid, kind)
                     self.log.warning("@全体提醒到 %s 发送失败，降级为普通文字：%s", openid, e)
             try:
                 retry_qq("动态文字至 %s" % openid, lambda: client.send_text(openid, text),
                          attempts=2, logger=self.log)
                 self.log.info("旧版动态文字已发送 -> %s（%s）", openid, d.get("id"))
                 ok += 1
+                ok_targets.append(g)
             except Exception as e:
+                failed.append((g, e))
                 self.log.error("旧版动态文字到 %s 失败：%s", openid, e)
         if ok == 0:
-            return 0
+            return 0, failed
         tmp = None
         try:
             png, tmp = shot_mod.render_dynamic_card(
                 d, self._browser_resolver(settings),
                 max_images=int(settings["dynamics"].get("max_images", 4)), logger=self.log)
             data = open(png, "rb").read()
-            for g in targets:
+            for g in ok_targets:
                 try:
                     retry_qq("旧版动态卡片至 %s" % g["openid"],
                              lambda: client.send_image_data(
@@ -675,7 +798,7 @@ class NotificationEngine:
             self.log.warning("动态截图失败，降级使用原图：%s", e)
             imgs = d.get("images") or []
             if imgs:
-                for g in targets:
+                for g in ok_targets:
                     try:
                         retry_qq("动态原图至 %s" % g.get("openid"),
                                  lambda: client.send_cover(g["openid"], imgs[0]),
@@ -685,7 +808,7 @@ class NotificationEngine:
         finally:
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
-        return ok
+        return ok, failed
 
     def _send_dynamic(self, d, settings, client, targets, kind="dynamic", room=None):
         """默认：每个群一条「图片在上 + 文案在下」的 Markdown 消息。
@@ -696,10 +819,12 @@ class NotificationEngine:
         """
         if not settings.get("combine_media_text", True):
             return self._send_dynamic_legacy(d, settings, client, targets, kind=kind, room=room)
-        text = self._dynamic_message_text(d, settings, kind)
+        text = strip_at_all(self._dynamic_message_text(d, settings, kind))
         allow_at = bool(room) and effective_at_all(settings, room, kind)
+        bot_id = getattr(client, "bot_id", "")
         tmp = None
         png = None
+        failed = []
         if settings["dynamics"].get("screenshot", True):
             try:
                 b = self._browser_resolver(settings)
@@ -723,7 +848,13 @@ class NotificationEngine:
                 openid = g.get("openid")
                 if not openid:
                     continue
-                if allow_at and self._claim_at_all(getattr(client, "bot_id", ""), openid, kind):
+                if allow_at and self._claim_at_all(bot_id, openid, kind):
+                    at_attempted = False
+
+                    def _mark_attempt():
+                        nonlocal at_attempted
+                        at_attempted = True
+
                     try:
                         img_url = ""
                         if not data and d.get("images"):
@@ -731,13 +862,18 @@ class NotificationEngine:
                         self._send_markdown_notice(
                             client, openid, text, image_url=img_url, image_data=data,
                             filename="dynamic_%s.png" % d.get("id"), alt="B站动态",
-                            at_all=True)
+                            at_all=True, on_send_attempt=_mark_attempt)
+                        self._commit_at_all(bot_id, openid, kind)
                         self.log.info("已发送带@全体%s提醒 -> %s（%s）",
                                       "新视频" if kind == "video" else "动态",
                                       openid, d.get("id"))
                         ok += 1
                         continue
                     except Exception as e:
+                        if at_attempted and self._at_all_error_keeps_quota(e):
+                            self._commit_at_all(bot_id, openid, kind)
+                        else:
+                            self._release_at_all(bot_id, openid, kind)
                         self.log.warning("@全体提醒到 %s 发送失败，降级为普通图文：%s", openid, e)
                 try:
                     if data:
@@ -771,10 +907,11 @@ class NotificationEngine:
                         ok += 1
                     except Exception as e2:
                         self.log.error("动态降级文字到 %s 也失败：%s", openid, e2)
+                        failed.append((g, e2))
         finally:
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
-        return ok
+        return ok, failed
 
     def _poll_dynamic(self, room, cfg):
         rid = room["id"]
@@ -783,6 +920,8 @@ class NotificationEngine:
         log = self.log
         if not (room.get("enable_dynamics", True) or room.get("enable_videos", True)):
             return
+        # 动态的部分失败补发不依赖本轮是否出现新动态。
+        self._flush_pending(room, cfg)
         uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
         if uid <= 0:
             log.warning("直播间 %s 动态 UID 无效，跳过", room.get("room_id"))
@@ -888,10 +1027,20 @@ class NotificationEngine:
             if sent_count >= int(dyn.get("max_per_cycle", 5)):
                 break
             kind = "video" if is_video else "dynamic"
-            sent = self._send_dynamic(p, settings, client, targets, kind=kind, room=room)
+            sent, failed = self._send_dynamic(p, settings, client, targets, kind=kind, room=room)
             if sent == 0:
                 log.error("动态 %s 所有群均发送失败，本轮停止，等待下次重试", p["id"])
                 return
+            if failed:
+                for g, e in failed:
+                    if isinstance(e, TransientError):
+                        self._queue_pending(
+                            rid, room.get("bot_id"), "dynamic:" + p["id"],
+                            self._dynamic_message_text(p, settings, kind),
+                            (p.get("images") or [""])[0], g)
+                    else:
+                        log.error("动态 %s 到 %s 发送失败（非瞬时，不补发）：%s",
+                                  p["id"], g.get("name") or g.get("openid"), e)
             with self._state_lock:
                 ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
                 ds2["last_pub_ts"] = p["pub_ts"]
@@ -979,7 +1128,11 @@ class NotificationEngine:
         """
         name = room.get("up_name") or "UP"
         wanted = str(dyn_id or "").strip()
-        items = dc.fetch_feed()
+        try:
+            items = dc.fetch_feed()
+        except BiliFeedError as e:
+            self.log.warning("测试动态：feed 暂不可用，尝试 detail fallback：%s", e)
+            items = []
         parsed = [parse_dynamic(x, default_name=name) for x in items]
         parsed = [p for p in parsed if p.get("id")]
         if not wanted:

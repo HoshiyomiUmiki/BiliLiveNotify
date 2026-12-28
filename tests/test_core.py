@@ -2,6 +2,7 @@
 """Headless regression tests for the GUI app's non-Qt core."""
 import copy
 import hashlib
+import io
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -225,6 +227,27 @@ class ModelsTests(unittest.TestCase):
         self.assertTrue(models.effective_at_all(s, r, "open"))
         self.assertIn("at_all_usage", models.normalize_state({}))
 
+    def test_markdown_safety_escapes_user_text_and_strips_raw_at_all(self):
+        from bilinotify.core.textsafe import escape_markdown, safe_format, strip_at_all
+
+        d = {
+            "name": "UP_[x]", "action": "发布了新动态",
+            "link": "https://t.bilibili.com/1", "id": "1",
+            "title": "**标题**", "text": "**加粗** <qqbot-at-everyone />",
+            "type": "DYNAMIC_TYPE_FORWARD",
+        }
+        out = bilibili.dynamic_text(d, models.DEFAULT_TEMPLATES["dynamic"])
+        self.assertIn("UP\\_\\[x\\]", out)
+        self.assertIn("\\*\\*标题\\*\\*", out)
+        self.assertNotIn("**标题**", out)
+        self.assertNotIn("<qqbot-at-everyone />", out)
+        self.assertIn("https://t.bilibili.com/1", out)
+        self.assertEqual(strip_at_all("a <QQBOT-AT-EVERYONE/> b"), "a  b")
+        self.assertEqual(safe_format("{name} {link}",
+                                     {"name": "x_y", "link": "https://e/x?a=1&b=2"}),
+                         "x\\_y https://e/x?a=1&b=2")
+        self.assertEqual(escape_markdown("a<b>c"), "a＜b＞c")
+
 
 class QQTests(unittest.TestCase):
     def test_two_bots_use_isolated_tokens_and_headers(self):
@@ -283,6 +306,37 @@ class QQTests(unittest.TestCase):
         hint = qq.friendly_hint(QQHTTPError(400, "u", "", code=40034105,
                                              message="主动消息失败, 无权限"))
         self.assertIn("主动在群聊内发言", hint)
+
+    def test_retryable_http_statuses_are_transient(self):
+        self.assertTrue(issubclass(qq.TransientHTTPError, qq.QQHTTPError))
+        self.assertTrue(issubclass(qq.TransientHTTPError, TransientError))
+        for status in (408, 425, 429, 500, 502, 503, 504):
+            with mock.patch.object(
+                    qq.urllib.request, "urlopen",
+                    side_effect=urllib.error.HTTPError(
+                        "https://x", status, "busy", None, io.BytesIO(b"{}"))):
+                with self.assertRaises(qq.TransientHTTPError):
+                    qq.http_json("https://x")
+        for status in (400, 403, 404):
+            with mock.patch.object(
+                    qq.urllib.request, "urlopen",
+                    side_effect=urllib.error.HTTPError(
+                        "https://x", status, "bad", None, io.BytesIO(b"{}"))):
+                with self.assertRaises(qq.QQHTTPError) as cm:
+                    qq.http_json("https://x")
+                self.assertNotIsInstance(cm.exception, TransientError)
+
+        attempts = {"n": 0}
+
+        def flaky():
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise qq.TransientHTTPError(503, "https://x", "busy")
+            return "ok"
+
+        with mock.patch.object(qq.time, "sleep", return_value=None):
+            self.assertEqual(qq.retry_qq("http503", flaky, attempts=3, delay=0), "ok")
+        self.assertEqual(attempts["n"], 3)
 
     def test_markdown_and_media_upload_flow(self):
         calls = []
@@ -508,6 +562,7 @@ class EngineTests(unittest.TestCase):
         st = eng.store.state["rooms"]["r1"]
         st["dynamics"] = {"last_pub_ts": 100, "last_id": "100", "initialized": True}
         feed = [dynamic_item("401", 200, "DYNAMIC_TYPE_DRAW", "MAJOR_TYPE_DRAW", True)]
+        feed[0]["modules"]["module_dynamic"]["desc"]["text"] = "hi <qqbot-at-everyone />"
 
         class FakeDyn:
             def fetch_feed(self):
@@ -520,8 +575,116 @@ class EngineTests(unittest.TestCase):
         for _kind, _openid, content in mds:
             self.assertTrue(content.startswith("![B站动态"))
             self.assertIn("<qqbot-at-everyone />", content)
+            self.assertEqual(content.count("<qqbot-at-everyone />"), 1)
             self.assertIn("https://t.bilibili.com/401", content)
         self.assertEqual(eng.store.state["rooms"]["r1"]["dynamics"]["last_id"], "401")
+
+    def test_at_all_reservation_commit_release(self):
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        self.assertTrue(eng._claim_at_all("b1", "OPEN1", "open"))
+        self.assertNotIn("OPEN1", eng.store.state.get("at_all_usage", {}).get("b1", {}))
+        self.assertFalse(eng._claim_at_all("b1", "OPEN1", "open"))
+        eng._release_at_all("b1", "OPEN1", "open")
+        self.assertTrue(eng._claim_at_all("b1", "OPEN1", "open"))
+        eng._commit_at_all("b1", "OPEN1", "open")
+        self.assertEqual(eng.store.state["at_all_usage"]["b1"]["OPEN1"], eng._at_all_day())
+        self.assertFalse(eng._claim_at_all("b1", "OPEN1", "open"))
+        self.assertFalse(eng._at_all_error_keeps_quota(QQHTTPError(400, "u", "")))
+        self.assertTrue(eng._at_all_error_keeps_quota(QQHTTPError(429, "u", "")))
+        self.assertTrue(eng._at_all_error_keeps_quota(TransientError("dns")))
+
+    def test_dynamic_partial_failure_is_queued_and_flushed_without_new_post(self):
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        cfg = eng.config
+        r1 = room_of(eng, "r1")
+        eng.store.state["rooms"]["r1"] = models.default_room_state()
+        st = eng.store.state["rooms"]["r1"]
+        st["dynamics"] = {"last_pub_ts": 100, "last_id": "100", "initialized": True}
+        feed = [dynamic_item("701", 200)]
+
+        class FakeDyn:
+            def fetch_feed(self):
+                return feed
+
+        eng._dyn_clients["r1"] = FakeDyn()
+        f1.fail_markdown.add("OPEN1")
+        f1.fail_text.add("OPEN1")
+        patched = lambda desc, fn, attempts=3, delay=1.0, logger=None: fn()
+        with mock.patch.object(engine_mod, "retry_qq", side_effect=patched):
+            eng._poll_dynamic(r1, cfg)
+        self.assertEqual(st["dynamics"]["last_id"], "701")
+        self.assertEqual(len(st["pending"]), 1)
+        self.assertEqual(st["pending"][0]["key"], "dynamic:701")
+        self.assertEqual(st["pending"][0]["openid"], "OPEN1")
+        self.assertTrue(any(c[0] == "markdown" and c[1] == "OPEN2" for c in f1.calls))
+        self.assertFalse(any(c[1] == "OPEN1" for c in f1.calls))
+        f1.fail_markdown.clear()
+        f1.fail_text.clear()
+        f1.calls.clear()
+        with mock.patch.object(engine_mod, "retry_qq", side_effect=patched):
+            eng._poll_dynamic(r1, cfg)       # no new post: only flush happens
+        self.assertEqual([(c[0], c[1]) for c in f1.calls], [("markdown", "OPEN1")])
+        self.assertIn("701", f1.calls[0][2])
+        self.assertEqual(st["pending"], [])
+
+    def test_dynamic_non_transient_partial_failure_is_not_queued(self):
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        cfg = eng.config
+        r1 = room_of(eng, "r1")
+        eng.store.state["rooms"]["r1"] = models.default_room_state()
+        st = eng.store.state["rooms"]["r1"]
+        st["dynamics"] = {"last_pub_ts": 100, "last_id": "100", "initialized": True}
+
+        class FakeDyn:
+            def fetch_feed(self):
+                return [dynamic_item("702", 200)]
+
+        eng._dyn_clients["r1"] = FakeDyn()
+        bad = QQHTTPError(400, "u", "", code=40034001, message="bad request")
+        orig_md, orig_text = f1.send_markdown, f1.send_text
+
+        def send_markdown(openid, content):
+            if openid == "OPEN1":
+                raise bad
+            return orig_md(openid, content)
+
+        def send_text(openid, content):
+            if openid == "OPEN1":
+                raise bad
+            return orig_text(openid, content)
+
+        f1.send_markdown = send_markdown
+        f1.send_text = send_text
+        patched = lambda desc, fn, attempts=3, delay=1.0, logger=None: fn()
+        with mock.patch.object(engine_mod, "retry_qq", side_effect=patched):
+            eng._poll_dynamic(r1, cfg)
+        self.assertEqual(st["dynamics"]["last_id"], "702")
+        self.assertEqual(st["pending"], [])
+
+    def test_bili_feed_empty_vs_error_and_test_fallback(self):
+        dc = bilibili.BiliDynamicClient(1, retries=2, retry_delay=0.5, warmup=False)
+        with mock.patch.object(dc, "_signed", return_value="https://x"), \
+                mock.patch.object(dc, "_get_json",
+                                  return_value={"code": 0, "data": {"items": []}}), \
+                mock.patch.object(bilibili.time, "sleep", return_value=None):
+            self.assertEqual(dc.fetch_feed(), [])
+        with mock.patch.object(dc, "_signed", return_value="https://x"), \
+                mock.patch.object(dc, "_get_json",
+                                  side_effect=bilibili.BiliError("boom")), \
+                mock.patch.object(bilibili.time, "sleep", return_value=None):
+            with self.assertRaises(bilibili.BiliFeedError):
+                dc.fetch_feed()
+
+        class FakeDyn:
+            def fetch_feed(self):
+                raise bilibili.BiliFeedError("feed down")
+
+            def fetch_detail(self, dyn_id):
+                return dynamic_item("999", 300)
+
+        eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
+        with mock.patch.object(engine_mod, "BiliDynamicClient", return_value=FakeDyn()):
+            self.assertEqual(eng.test_send_dynamic("b1", "g1", "r1", "999"), "999")
 
     def test_markdown_notice_uploads_card_and_cleans_up(self):
         eng, f1, _ = self.make_engine(lambda rid: {"live_status": 0})
@@ -718,6 +881,47 @@ class LegacyAndBrowserTests(unittest.TestCase):
 
 
 class PathAndLaunchTests(unittest.TestCase):
+    def setUp(self):
+        # AppData 可能在测试机可写；给每次测试一个隔离的指针文件，避免把
+        # 用户实际使用的数据目录改写为随机临时目录。
+        self._pointer_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._pointer_tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {
+            "BILILIVE_NOTIFY_POINTER": os.path.join(self._pointer_tmp.name, "data-dir.txt"),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_data_dir_pointer_pins_choice_and_recovers_from_stale_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            first = paths.Path(d) / "first"
+            richer = paths.Path(d) / "richer"
+            first.mkdir()
+            richer.mkdir()
+            (first / "config.json").write_text(json.dumps({
+                "bots": [{"id": "b1"}], "groups": [], "rooms": [],
+            }), encoding="utf-8")
+            (richer / "config.json").write_text(json.dumps({
+                "bots": [{"id": "b1"}], "groups": [{"id": "g1"}],
+                "rooms": [{"id": "r1"}],
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": ""}):
+                with mock.patch.object(paths, "_data_candidates",
+                                       return_value=[first, richer]):
+                    self.assertEqual(paths.app_data_dir(), richer)
+                    self.assertEqual(paths._read_data_pointer(), richer.resolve())
+                    # 之后候选里出现其它配置，指针仍固定首次选择。
+                    (richer / "config.json").write_text(
+                        '{"bots": [], "groups": [], "rooms": []}', encoding="utf-8")
+                    self.assertEqual(paths.app_data_dir(), richer)
+                    # 指针目标已不存在/不可写时，重新选择并写回。
+                    paths._pointer_path().write_text(
+                        str(paths.Path(d) / "gone"), encoding="utf-8")
+                    with mock.patch.object(paths, "_data_candidates",
+                                           return_value=[first]):
+                        self.assertEqual(paths.app_data_dir(), first)
+                    self.assertEqual(paths._read_data_pointer(), first.resolve())
+
     def test_app_data_dir_falls_back_when_first_choice_unwritable(self):
         with tempfile.TemporaryDirectory() as d:
             blocker = os.path.join(d, "not-a-dir")

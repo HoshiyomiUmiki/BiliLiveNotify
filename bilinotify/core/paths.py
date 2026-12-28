@@ -54,6 +54,43 @@ def _config_entity_count(path: Path):
         return None
 
 
+def _pointer_path() -> Path:
+    """数据目录指针文件；--data-dir / BILILIVE_NOTIFY_DATA 不读写它。"""
+    override = os.environ.get("BILILIVE_NOTIFY_POINTER")
+    if override:
+        return Path(override)
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if base:
+        return Path(base) / APP_DIR_NAME / "data-dir.txt"
+    return Path(tempfile.gettempdir()) / APP_DIR_NAME / "data-dir.txt"
+
+
+def _read_data_pointer():
+    try:
+        raw = _pointer_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except (OSError, ValueError):
+        return None
+
+
+def _write_data_pointer(path: Path) -> bool:
+    """原子写入用户级指针；失败不影响本次选择。"""
+    target = _pointer_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(str(Path(path).resolve()), encoding="utf-8")
+        os.replace(str(tmp), str(target))
+        return True
+    except OSError:
+        return False
+
+
 def app_data_dir() -> Path:
     """用户数据目录：%APPDATA%\\BiliLiveNotify；不可写时自动回退（可用环境变量覆盖）。"""
     override = os.environ.get("BILILIVE_NOTIFY_DATA")
@@ -62,27 +99,33 @@ def app_data_dir() -> Path:
         p.mkdir(parents=True, exist_ok=True)
         return p
     candidates = _data_candidates()
-    # 升级保护：旧版本在某些受限目录中无法写 %APPDATA% 时，会把配置回退到
-    # exe 旁的 BiliLiveNotifyData。修复 EXE 完整性标签后 %APPDATA% 变为可写，
-    # 若直接取第一个可写目录会让老用户突然进入首次引导、看不到原配置。
-    #
-    # 反过来也有坑：如果某次从别的目录启动，生成了一个全新的空配置目录
-    # （只有 onboarding_done=True，bot/群/直播间都是空的），只按“config.json
-    # 存在”选目录就会永远选到这个空目录，旧的正式配置反而再也加载不到。
-    # 因此先在有 config.json 的目录里选“配置实体最多”的（同为 0 时按候选
-    # 顺序），为空时才回退到首个可写目录，避免覆盖/冷落已有配置。
+    # 1) 用户级指针固定住用户的数据目录：首次按旧规则选一次，之后即使
+    #    其它候选里出现实体更多/更少的配置，也不会自动切换。
+    pointer = _read_data_pointer()
+    if pointer is not None and pointer.is_dir() and _writable_dir(pointer):
+        return pointer
+
+    # 2) 首次选择：沿用 1.1.7 的兼容规则，取配置实体最多的候选（同分按
+    #    候选顺序），为空时回退到首个可写目录。随后把选择写入指针。
     configured = []
     for index, candidate in enumerate(candidates):
         if (candidate / "config.json").is_file():
             score = _config_entity_count(candidate)
             if score is not None:
                 configured.append((score, -index, candidate))
+    chosen = None
     for _score, _neg_index, candidate in sorted(configured, reverse=True):
         if _writable_dir(candidate):
-            return candidate
-    for candidate in candidates:
-        if _writable_dir(candidate):
-            return candidate
+            chosen = candidate
+            break
+    if chosen is None:
+        for candidate in candidates:
+            if _writable_dir(candidate):
+                chosen = candidate
+                break
+    if chosen is not None:
+        _write_data_pointer(chosen)
+        return chosen
     raise RuntimeError("找不到可写的数据目录；请用 --data-dir 指定一个有写权限的目录")
 
 

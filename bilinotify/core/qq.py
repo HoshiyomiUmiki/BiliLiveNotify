@@ -62,6 +62,13 @@ class QQHTTPError(QQError):
         super().__init__(msg)
 
 
+class TransientHTTPError(QQHTTPError, TransientError):
+    """可重试的 HTTP 状态（限流/服务端临时错误/请求超时）。"""
+
+
+RETRYABLE_HTTP_STATUSES = frozenset((408, 425, 429, 500, 502, 503, 504))
+
+
 def friendly_hint(exc):
     """把常见 QQ API 错误翻译成用户能照着做的提示。"""
     if isinstance(exc, QQHTTPError):
@@ -115,7 +122,8 @@ def http_json(url, method="GET", body=None, token=None, appid=None,
             message = obj.get("message") or obj.get("msg")
         except Exception:
             pass
-        raise QQHTTPError(e.code, url, detail, code=code, message=message) from None
+        cls = TransientHTTPError if e.code in RETRYABLE_HTTP_STATUSES else QQHTTPError
+        raise cls(e.code, url, detail, code=code, message=message) from None
     except urllib.error.URLError as e:
         raise TransientError("URLError %s: %s" % (url, e.reason)) from None
     except (TimeoutError, ConnectionError, OSError) as e:
@@ -289,8 +297,9 @@ class QQClient:
                 detail = e.read().decode("utf-8", "replace")
             except Exception:
                 pass
-            raise QQHTTPError(e.code, presigned_url, detail,
-                              message="素材预签名 URL 上传失败") from None
+            cls = TransientHTTPError if e.code in RETRYABLE_HTTP_STATUSES else QQHTTPError
+            raise cls(e.code, presigned_url, detail,
+                      message="素材预签名 URL 上传失败") from None
         except urllib.error.URLError as e:
             raise TransientError("素材上传 URLError：%s" % (e.reason,)) from None
         except (TimeoutError, ConnectionError, OSError) as e:

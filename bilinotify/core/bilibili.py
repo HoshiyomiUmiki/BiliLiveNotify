@@ -12,6 +12,7 @@ from http.cookiejar import Cookie, CookieJar
 from http.cookies import SimpleCookie
 
 from .logutil import get_logger
+from .textsafe import escape_markdown, safe_format
 
 BILI_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -32,6 +33,10 @@ ACTION_BY_TYPE = {
 
 class BiliError(RuntimeError):
     pass
+
+
+class BiliFeedError(BiliError):
+    """动态 feed 重试耗尽后仍不可用（区别于正常的空列表）。"""
 
 
 class BiliRisk(BiliError):
@@ -208,7 +213,7 @@ def id_key(p):
 
 def dynamic_text(d, template, max_len=900, fallback=None):
     try:
-        text = template.format(
+        text = safe_format(template, dict(
             name=d.get("name") or "UP",
             action=d.get("action") or "发布了新动态",
             link=d.get("link") or "",
@@ -216,18 +221,19 @@ def dynamic_text(d, template, max_len=900, fallback=None):
             title=d.get("title") or "",
             text=d.get("text") or "",
             jump_url=d.get("jump_url") or "",
-        )
+        ))
     except Exception:
-        text = fallback or ("【动态提醒】\n[%s]%s\n=====\n动态地址：%s" % (
-            d.get("name") or "UP", d.get("action") or "发布了新动态", d.get("link") or ""))
+        text = escape_markdown(fallback) if fallback else ("【动态提醒】\n[%s]%s\n=====\n动态地址：%s" % (
+            escape_markdown(d.get("name") or "UP"),
+            escape_markdown(d.get("action") or "发布了新动态"), d.get("link") or ""))
     extra = []
     # 模板自己已经引用了该字段时不再重复追加；默认动态模板未包含 title/jump_url。
     if d.get("title") and "{title" not in (template or ""):
-        extra.append("【%s】" % d["title"])
+        extra.append("【%s】" % escape_markdown(d["title"]))
     if d.get("jump_url") and "{jump_url" not in (template or ""):
         extra.append("视频地址：%s" % d["jump_url"])
     if d.get("type") == "DYNAMIC_TYPE_FORWARD" and d.get("text"):
-        extra.append("【动态内容】\n%s" % d["text"][:200])
+        extra.append("【动态内容】\n%s" % escape_markdown(d["text"][:200]))
     if extra:
         head, sep, tail = text.partition("\n=====\n")
         if sep:
@@ -240,8 +246,10 @@ def dynamic_text(d, template, max_len=900, fallback=None):
 def video_text(d, template, max_len=900):
     """新视频提醒文案；默认模板已带 title 与 jump_url，不会重复追加。"""
     fallback = "【新视频提醒】\n%s %s\n%s\n视频地址：%s" % (
-        d.get("name") or "UP", d.get("action") or "发布了新视频",
-        d.get("title") or "", d.get("jump_url") or d.get("link") or "")
+        d.get("name") or "UP",
+        d.get("action") or "发布了新视频",
+        d.get("title") or "",
+        d.get("jump_url") or d.get("link") or "")
     return dynamic_text(d, template, max_len=max_len, fallback=fallback)
 
 
@@ -334,6 +342,7 @@ class BiliDynamicClient:
 
     def fetch_feed(self):
         last = "empty"
+        saw_empty = False
         for _ in range(self.retries):
             try:
                 url = self._signed("/x/polymer/web-dynamic/v1/feed/space", {
@@ -351,6 +360,7 @@ class BiliDynamicClient:
                 if items:
                     return items
                 last = "empty items"
+                saw_empty = True
             except urllib.error.HTTPError as e:
                 if e.code == 412:
                     self.refresh()
@@ -362,7 +372,10 @@ class BiliDynamicClient:
                 last = "%s: %s" % (type(e).__name__, e)
             time.sleep(self.retry_delay)
         self.log.warning("dynamic feed unavailable after %s tries (%s)", self.retries, last)
-        return []
+        if saw_empty:
+            # code=0 + items=[] 是正常结果（这个 UP 最近没有动态），不是故障。
+            return []
+        raise BiliFeedError(last)
 
     def fetch_detail(self, dyn_id):
         url = self._signed("/x/polymer/web-dynamic/v1/detail", {"id": str(dyn_id)})
