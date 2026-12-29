@@ -1,0 +1,7 @@
+@echo off
+setlocal
+set "BLN_ROOT=%~dp0"
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; try { $r=$env:BLN_ROOT; Write-Host ('Directory: '+$r); $t=[IO.Path]::Combine($r,[IO.Path]::GetRandomFileName()); $f=[IO.File]::Open($t,'CreateNew','Write','None'); $f.Dispose(); [IO.File]::Delete($t); Write-Host 'Write test: OK'; $free=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($r)).AvailableFreeSpace; Write-Host ('Free MB: '+[math]::Floor($free/1MB)); if($free -lt 200MB){Write-Warning 'Low free space'}; $sha=[Security.Cryptography.SHA256]::Create(); $bad=0; $lines=[IO.File]::ReadAllLines((Join-Path $r 'Bundle.sha256')); foreach($line in $lines){$hash,$name=$line -split '  ',2; if($name -match '\.\.|:|^[/\\]'){throw 'Unexpected manifest path'}; $p=Join-Path $r $name; if(!(Test-Path -LiteralPath $p -PathType Leaf)){Write-Host ('MISSING: '+$name);$bad++} else{$stream=[IO.File]::OpenRead($p); try{$check=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')}finally{$stream.Dispose()}; if($check -ne $hash){Write-Host ('CHANGED: '+$name);$bad++}}}; $sha.Dispose(); if($bad){throw 'Extract a fresh complete copy of the package.'}; Write-Host ('OK: '+$lines.Length+' files verified.'); if($lines.Length -eq 1){Write-Host 'Single EXE: dependencies embedded. If startup fails, use the portable folder edition.'} } catch {Write-Host ('ERROR: '+$_.Exception.Message); exit 1}"
+set "BLN_RC=%errorlevel%"
+if /i not "%~1"=="--quiet" pause
+exit /b %BLN_RC%

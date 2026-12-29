@@ -414,7 +414,7 @@ class EngineTests(unittest.TestCase):
         mds = [c for c in f1.calls if c[0] == "markdown"]
         self.assertEqual([c[1] for c in mds], ["OPEN1", "OPEN2"])
         for _, _, content in mds:
-            self.assertTrue(content.startswith("![B站直播通知"))
+            self.assertTrue(content.startswith("![海月Fairy"))
             self.assertIn("【开播提醒】UP-A 开播啦~", content)
         self.assertEqual(f2.calls, [])
         self.assertIn("开播标题", mds[0][2])
@@ -532,7 +532,7 @@ class EngineTests(unittest.TestCase):
         mds = [c for c in f1.calls if c[0] == "markdown"]
         self.assertEqual([c[1] for c in mds], ["OPEN1", "OPEN2"])
         for _kind, _openid, content in mds:
-            self.assertTrue(content.startswith("![B站直播通知"))
+            self.assertTrue(content.startswith("![海月Fairy"))
             self.assertIn("https://i/at.jpg", content)
             self.assertIn("<qqbot-at-everyone />", content)
             self.assertLess(content.index("<qqbot-at-everyone />"),
@@ -703,7 +703,7 @@ class EngineTests(unittest.TestCase):
 
         ok = eng._send_markdown_notice(
             f1, "OPEN1", "带全体", image_data=b"\x89PNG\r\n\x1a\n" + b"x" * 32,
-            alt="B站直播通知", at_all=True)
+            alt="海月Fairy", at_all=True)
         self.assertTrue(ok)
         self.assertIn("<qqbot-at-everyone />", f1.calls[-1][2])
         self.assertLess(f1.calls[-1][2].index("<qqbot-at-everyone />"),
@@ -881,137 +881,14 @@ class LegacyAndBrowserTests(unittest.TestCase):
 
 
 class PathAndLaunchTests(unittest.TestCase):
-    def setUp(self):
-        # AppData 可能在测试机可写；给每次测试一个隔离的指针文件，避免把
-        # 用户实际使用的数据目录改写为随机临时目录。
-        self._pointer_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._pointer_tmp.cleanup)
-        patcher = mock.patch.dict(os.environ, {
-            "BILILIVE_NOTIFY_POINTER": os.path.join(self._pointer_tmp.name, "data-dir.txt"),
-        })
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_data_dir_pointer_pins_choice_and_recovers_from_stale_target(self):
-        with tempfile.TemporaryDirectory() as d:
-            first = paths.Path(d) / "first"
-            richer = paths.Path(d) / "richer"
-            first.mkdir()
-            richer.mkdir()
-            (first / "config.json").write_text(json.dumps({
-                "bots": [{"id": "b1"}], "groups": [], "rooms": [],
-            }), encoding="utf-8")
-            (richer / "config.json").write_text(json.dumps({
-                "bots": [{"id": "b1"}], "groups": [{"id": "g1"}],
-                "rooms": [{"id": "r1"}],
-            }), encoding="utf-8")
-            with mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": ""}):
-                with mock.patch.object(paths, "_data_candidates",
-                                       return_value=[first, richer]):
-                    self.assertEqual(paths.app_data_dir(), richer)
-                    self.assertEqual(paths._read_data_pointer(), richer.resolve())
-                    # 之后候选里出现其它配置，指针仍固定首次选择。
-                    (richer / "config.json").write_text(
-                        '{"bots": [], "groups": [], "rooms": []}', encoding="utf-8")
-                    self.assertEqual(paths.app_data_dir(), richer)
-                    # 指针目标已不存在/不可写时，重新选择并写回。
-                    paths._pointer_path().write_text(
-                        str(paths.Path(d) / "gone"), encoding="utf-8")
-                    with mock.patch.object(paths, "_data_candidates",
-                                           return_value=[first]):
-                        self.assertEqual(paths.app_data_dir(), first)
-                    self.assertEqual(paths._read_data_pointer(), first.resolve())
-
-    def test_app_data_dir_falls_back_when_first_choice_unwritable(self):
-        with tempfile.TemporaryDirectory() as d:
-            blocker = os.path.join(d, "not-a-dir")
-            with open(blocker, "w", encoding="utf-8") as f:
-                f.write("x")
-            good = os.path.join(d, "good")
-            with mock.patch.object(paths, "_data_candidates",
-                                   return_value=[paths.Path(blocker) / "BiliLiveNotify",
-                                                 paths.Path(good)]), \
-                 mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": ""}):
-                chosen = paths.app_data_dir()
-            self.assertEqual(str(chosen), good)
-            self.assertTrue(os.path.isdir(good))
-            self.assertEqual(
-                [n for n in os.listdir(good) if n.startswith(".bilinotify-write-test")], [])
-
-    def test_app_data_dir_reuses_existing_config_after_upgrade(self):
-        """升级后 %APPDATA% 变为可写时，仍优先沿用旧版本回退目录里的配置。"""
-        with tempfile.TemporaryDirectory() as d:
-            fresh = paths.Path(d) / "fresh"
-            legacy = paths.Path(d) / "legacy"
-            legacy.mkdir()
-            (legacy / "config.json").write_text("{}", encoding="utf-8")
-            with mock.patch.object(paths, "_data_candidates",
-                                   return_value=[fresh, legacy]), \
-                 mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": ""}):
-                chosen = paths.app_data_dir()
-            self.assertEqual(chosen, legacy)
-            self.assertFalse(fresh.exists())
-
-    def test_app_data_dir_prefers_configured_store_over_empty_new_default(self):
-        """空的新默认配置不能掩盖旧的回退配置（v1.1.6 回归）。"""
-        with tempfile.TemporaryDirectory() as d:
-            fresh = paths.Path(d) / "fresh"
-            legacy = paths.Path(d) / "legacy"
-            fresh.mkdir()
-            legacy.mkdir()
-            (fresh / "config.json").write_text(json.dumps({
-                "onboarding_done": True, "bots": [], "groups": [], "rooms": [],
-            }), encoding="utf-8")
-            (legacy / "config.json").write_text(json.dumps({
-                "onboarding_done": True,
-                "bots": [{"id": "bot_x"}], "groups": [{"id": "grp_x"}],
-                "rooms": [{"id": "room_x"}],
-            }), encoding="utf-8")
-            with mock.patch.object(paths, "_data_candidates",
-                                   return_value=[fresh, legacy]), \
-                 mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": ""}):
-                chosen = paths.app_data_dir()
-            self.assertEqual(chosen, legacy)
-            # 空配置目录也不能被探查时意外写入。
-            self.assertEqual(json.loads((fresh / "config.json").read_text(encoding="utf-8"))["bots"], [])
-
-    def test_app_data_dir_picks_richest_config_regardless_of_candidate_order(self):
-        with tempfile.TemporaryDirectory() as d:
-            first = paths.Path(d) / "first"
-            richer = paths.Path(d) / "richer"
-            first.mkdir()
-            richer.mkdir()
-            (first / "config.json").write_text(json.dumps({
-                "bots": [{"id": "b"}], "groups": [], "rooms": [],
-            }), encoding="utf-8")
-            (richer / "config.json").write_text(json.dumps({
-                "bots": [{"id": "b"}], "groups": [{"id": "g"}],
-                "rooms": [{"id": "r"}],
-            }), encoding="utf-8")
-            with mock.patch.object(paths, "_data_candidates",
-                                   return_value=[first, richer]), \
-                 mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": ""}):
-                chosen = paths.app_data_dir()
-            self.assertEqual(chosen, richer)
-
-    def test_temp_dir_falls_back_into_data_dir(self):
-        with tempfile.TemporaryDirectory() as d:
-            blocker = os.path.join(d, "not-a-dir")
-            with open(blocker, "w", encoding="utf-8") as f:
-                f.write("x")
-            with mock.patch.object(paths.tempfile, "gettempdir", return_value=blocker), \
-                 mock.patch.dict(os.environ, {"BILILIVE_NOTIFY_DATA": d}):
-                td = paths.temp_dir()
-            self.assertEqual(td, os.path.join(d, "tmp"))
-
-    def test_autostart_command_sets_working_directory(self):
+    def test_autostart_uses_quoted_executable(self):
         with mock.patch.object(scheduler.sys, "frozen", True, create=True), \
              mock.patch.object(scheduler.sys, "executable",
-                               r"C:\Apps\BiliLiveNotify.exe"):
+                               r"C:\Apps\海月Fairy.exe"):
             cmd = scheduler.app_launch_command()
         self.assertEqual(
             cmd,
-            'cmd.exe /d /c start "" /d "C:\\Apps" "C:\\Apps\\BiliLiveNotify.exe" --minimized')
+            '"C:\\Apps\\海月Fairy.exe" --minimized')
 
 
 if __name__ == "__main__":

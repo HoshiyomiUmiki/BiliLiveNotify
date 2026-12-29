@@ -7,8 +7,8 @@ from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QFormLayout, QGroupBox
                                QHBoxLayout, QLineEdit, QPlainTextEdit, QScrollArea,
                                QSpinBox, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
-from ..core import legacy, scheduler
-from ..core.logutil import read_log_tail
+from ..core import scheduler
+from ..core.logutil import LogTail
 from ..core.models import validate_config
 from . import widgets
 from .browser_panel import BrowserSelector
@@ -73,7 +73,9 @@ class LogsPage(QWidget):
     def refresh(self, force=False):
         path = getattr(self.win, "log_path", "") or ""
         self.path_label.setText("日志文件：%s" % (path or "（未设置日志路径）"))
-        text = read_log_tail(path, 500) if path else ""
+        if not hasattr(self, "_tail"):
+            self._tail = LogTail()
+        text = self._tail.read(path) if path else ""
         if text == self._last and not force:
             return
         self._last = text
@@ -100,7 +102,7 @@ class SettingsPage(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(10)
-        header = widgets.PageHeader("设置", "修改轮询、通知模板、浏览器和数据导入等选项。修改后请点击「保存设置」。")
+        header = widgets.PageHeader("设置", "修改轮询、通知模板、浏览器等选项。修改后请点击「保存设置」。")
         save = widgets.button("保存设置", "primary")
         save.clicked.connect(self._save)
         header.add_action(save)
@@ -140,7 +142,7 @@ class SettingsPage(QWidget):
         bv.addWidget(self.autostart_cb)
         v.addWidget(box)
         v.addWidget(widgets.label(
-            "自启动会写入注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 下的 BiliLiveNotify 项。"
+            "自启动会写入注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 下以 Umiki-Fairy-Dev- 开头的独立项。"
             "托盘图标单击/双击可恢复主窗口，右键可退出。", "hint", wrap=True))
         v.addStretch(1)
         return w
@@ -265,12 +267,6 @@ class SettingsPage(QWidget):
             "hint", wrap=True))
         v.addWidget(widgets.hline())
 
-        v.addWidget(widgets.label("从旧版脚本导入", "sectiontitle"))
-        self.legacy_label = widgets.label("", "hint", wrap=True)
-        v.addWidget(self.legacy_label)
-        b3 = widgets.button("从旧版脚本导入…")
-        b3.clicked.connect(self._import_legacy)
-        v.addWidget(b3, 0, Qt.AlignLeft)
         self.legacy_warn = widgets.label("", "hint", wrap=True)
         v.addWidget(self.legacy_warn)
 
@@ -285,35 +281,6 @@ class SettingsPage(QWidget):
         v.addStretch(1)
         return w
 
-    def _import_legacy(self):
-        info = legacy.detect_legacy()
-        if not info.get("available"):
-            widgets.warn(self, "没有找到旧版配置",
-                         "未在 %s 找到旧版 config.json。\n旧版脚本默认目录为 %%USERPROFILE%%\\qqbot-bili-notify。"
-                         % info.get("dir"))
-            return
-        summary, problems = legacy.preview_legacy()
-        text = ("即将从旧版脚本导入并替换当前全部配置：\n\n"
-                "目录：%s\nAppID：%s\n直播间：%s（%s）\n群数量：%s\n\n"
-                % (summary.get("dir"), summary.get("appid"), summary.get("room_id"),
-                   summary.get("up_name"), summary.get("groups")))
-        if problems:
-            text += "注意：\n" + "\n".join("· " + p for p in problems) + "\n\n"
-        if not widgets.confirm(self, "从旧版导入", text + "导入后会覆盖当前配置与状态，确定吗？"):
-            return
-        try:
-            res = legacy.apply_legacy_import(self.store)
-        except Exception as e:
-            widgets.warn(self, "导入失败", error_text(e))
-            return
-        self.win.on_config_changed()
-        self.refresh()
-        msg = "旧版配置已导入。"
-        if res.get("warnings"):
-            msg += "\n\n提示：\n" + "\n".join("· " + w for w in res["warnings"])
-        widgets.info(self, "导入完成", msg)
-
-    # ------------------------------------------------------------ 刷新/保存
     def refresh(self):
         s = self.store.config.get("settings", {})
         dyn = s.get("dynamics", {})
@@ -328,7 +295,7 @@ class SettingsPage(QWidget):
             self.dyn_poll_spin.setValue(int(s.get("dynamic_poll_interval", 60)))
             self.start_min_cb.setChecked(bool(s.get("start_minimized", True)))
             self.min_tray_cb.setChecked(bool(s.get("minimize_to_tray", True)))
-            self.autostart_cb.setChecked(bool(s.get("autostart", False)))
+            self.autostart_cb.setChecked(scheduler.is_autostart_enabled())
             self.send_cover_cb.setChecked(bool(s.get("send_cover", True)))
             self.combine_cb.setChecked(bool(s.get("combine_media_text", True)))
             self.screenshot_cb.setChecked(bool(dyn.get("screenshot", True)))
@@ -351,9 +318,6 @@ class SettingsPage(QWidget):
             self.browser_selector.set_value(s.get("browser") or {})
             self.browser_selector.ensure_detected()
             self.data_dir_label.setText(str(self.store.data_dir))
-            info = legacy.detect_legacy()
-            self.legacy_label.setText("旧版脚本目录：%s\n状态：%s" % (
-                info.get("dir"), "找到 config.json" if info.get("available") else "未找到旧版 config.json"))
             lt = scheduler.legacy_task_state()
             if lt in ("running", "idle"):
                 self.legacy_warn.setText("⚠ 检测到旧计划任务 QQBotBiliNotify 仍存在（状态：%s）。"
@@ -391,8 +355,8 @@ class SettingsPage(QWidget):
         s["browser"] = self.browser_selector.value()
         bpath = s["browser"].get("path") or ""
         if bpath and not __import__("os").path.isfile(bpath):
-            widgets.warn(self, "浏览器路径无效", "找不到所选浏览器程序：\n%s" % bpath)
-            return
+            s["browser"] = {"provider": "", "path": ""}
+            self.win.show_toast("原浏览器路径已失效，将自动检测可用浏览器。")
         errs = validate_config(new_cfg)
         if errs:
             widgets.warn(self, "设置未保存", "请修正以下问题：\n\n" + "\n".join("· " + e for e in errs))
@@ -476,7 +440,7 @@ class HelpPage(QWidget):
         <h3>@全体成员 没有生效</h3>
         <p>QQ 官方要求机器人是目标群的管理员，并且同一机器人同一群每个自然日只能 @全体 一次；当天用过会降级为普通通知。请检查「设置 → 通知与模板」的全局开关，以及直播间编辑里的覆盖选项，并查看运行日志或 state.json 的 at_all_usage。</p>
         <h3>旧版任务仍在推送</h3>
-        <p>旧版脚本使用 Windows 计划任务 <code>QQBotBiliNotify</code>。若仍存在，请在「任务计划程序」中禁用，避免与新版重复发送。引导页和设置页会提示旧版导入。</p>
+        <p>旧版脚本使用 Windows 计划任务 <code>QQBotBiliNotify</code>。若仍存在，请在「任务计划程序」中禁用，避免与新版重复发送。</p>
         <h2>6. 数据、安全与便携</h2>
         <p>数据目录：<code>%s</code>。<code>config.json</code> 保存机器人、群、直播间与设置；<code>state.json</code> 保存状态、动态基线、待补发队列与 @全体 每日额度；<code>app.log</code> 为运行日志。AppSecret 使用 Windows DPAPI 加密，仅当前 Windows 用户可解密，不会上传到任何服务器；但请不要把数据目录直接发给别人。</p>
         <h2>7. 浏览器支持</h2>

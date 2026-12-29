@@ -711,7 +711,7 @@ class TestDialog(QDialog):
         self.hint.setWordWrap(True)
         v.addWidget(self.hint)
 
-        self.text_edit = QLineEdit("【测试】BiliLiveNotify 连接测试，收到请忽略。")
+        self.text_edit = QLineEdit("【测试】海月Fairy 连接测试，收到请忽略。")
         v.addWidget(_field_label("测试文字内容"))
         v.addWidget(self.text_edit)
 
@@ -795,7 +795,7 @@ class TestDialog(QDialog):
 
     def _send_text(self):
         b, g = self.bot_combo.currentData(), self.group_combo.currentData()
-        text = self.text_edit.text().strip() or "【测试】BiliLiveNotify 连接测试"
+        text = self.text_edit.text().strip() or "【测试】海月Fairy 连接测试"
         btn = self._busy(self.btn_text)
         run_async(lambda: self.engine.test_send_text(b, g, text),
                   lambda _r: self._ok("测试文字发送成功，请到 QQ 群查看。"),

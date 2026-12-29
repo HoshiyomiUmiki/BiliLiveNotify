@@ -47,7 +47,7 @@ class NOTIFYICONDATAW(ctypes.Structure):
     ]
 
 
-def probe_tray_registration(hwnd, tip="BiliLiveNotify"):
+def probe_tray_registration(hwnd, tip="Umiki-Fairy"):
     """尝试用真实的 Shell_NotifyIconW 注册一个隐藏图标并马上删除。
 
     返回 ``(ok, win32_error)``。非 Windows 返回 ``(True, 0)``。

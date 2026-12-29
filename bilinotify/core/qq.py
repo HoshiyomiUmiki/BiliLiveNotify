@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """QQ 官方机器人 API 客户端（每 bot 独立 token / msg_seq）。"""
+from . import transport
 import base64
 import hashlib
 import json
@@ -9,12 +10,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from .transport import open_api
+from .jobs import checkpoint
 
 from .logutil import get_logger
 
 API = "https://api.bot.qq.com"
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
-UA = "BiliLiveNotify/1.1"
+UA = "Umiki-Fairy/1.2.0"
 MEDIA_IMAGE_LIMIT = 10 * 1024 * 1024
 MEDIA_CONTENT_TYPE_EXT = {
     "image/png": ".png",
@@ -106,7 +109,8 @@ def http_json(url, method="GET", body=None, token=None, appid=None,
         for k, v in extra_headers.items():
             req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        checkpoint()
+        with open_api(req, timeout) as r:
             raw = r.read().decode("utf-8", "replace")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -115,6 +119,7 @@ def http_json(url, method="GET", body=None, token=None, appid=None,
             detail = e.read().decode("utf-8", "replace")
         except Exception:
             pass
+        e.close()
         code = message = None
         try:
             obj = json.loads(detail)
@@ -288,7 +293,7 @@ class QQClient:
         req.add_header("Content-Length", str(len(data)))
         req.add_header("User-Agent", UA)
         try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout, 60)) as r:
+            with transport.open_other(req, timeout=max(self.timeout, 60)) as r:
                 r.read()
                 return r.headers.get("ETag", "")
         except urllib.error.HTTPError as e:
@@ -359,5 +364,5 @@ class QQClient:
             raise QQError("机器人资料响应异常：%r" % (me,))
         return me
 
-    def test_send_text(self, openid, content="【测试】BiliLiveNotify 连接测试"):
+    def test_send_text(self, openid, content="【测试】海月Fairy 连接测试"):
         return self.send_text(openid, content)

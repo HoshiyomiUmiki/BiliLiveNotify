@@ -8,7 +8,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$d = $env:BLN_UNBLOCK_DI
 if errorlevel 1 (
   echo Failed. You can also right-click the downloaded zip - Properties - Unblock - OK, then extract again.
 ) else (
-  echo Done. You can now start BiliLiveNotify.exe.
+  echo Done. You can now start Umiki-Fairy.
 )
 echo.
 pause

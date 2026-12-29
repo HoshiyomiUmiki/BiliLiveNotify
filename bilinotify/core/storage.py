@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,13 @@ from . import dpapi
 from .models import (default_config, default_state, new_id, normalize_config,
                      normalize_state)
 from .paths import app_data_dir
+from .models import validate_config
+
+
+class DamagedFile(ValueError):
+    def __init__(self, path, reason):
+        self.path = path
+        super().__init__(f"无法加载 {path.name}，原文件已保留。\n{reason}")
 
 
 class Store:
@@ -24,34 +32,94 @@ class Store:
         self._lock = threading.RLock()
         self.config = self._load_config()
         self.state = self._load_state()
+        self._last_state = None
 
     # ---------- 读 ----------
-    def _read_json(self, path):
+    @staticmethod
+    def _read_checked(path, config):
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
+            if path.is_symlink():
+                raise ValueError("不允许符号链接")
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, dict):
+                raise ValueError("需要 JSON 对象")
+            if config:
+                for key in ("rooms", "groups", "bots"):
+                    if not isinstance(raw.get(key, []), list):
+                        raise ValueError(f"{key} 字段应为列表")
+                    for row in raw.get(key, []):
+                        if not isinstance(row, dict) or not isinstance(row.get("enabled", True), bool):
+                            raise ValueError(f"{key} 项格式错误")
+                if not isinstance(raw.get("settings", {}), dict):
+                    raise ValueError("设置格式错误")
+                cfg = normalize_config(raw)
+                # 允许用户在编辑器中修复尚未完成的绑定。
+                for key in ("poll_interval", "dynamic_poll_interval"):
+                    value = int(cfg["settings"][key])
+                    if not (5 if key == "poll_interval" else 30) <= value <= 3600:
+                        raise ValueError("轮询间隔无效")
+                for room in cfg["rooms"]:
+                    if not all(isinstance(room.get(flag, True), bool) for flag in
+                               ("enable_live", "enable_dynamics", "enable_videos", "all_groups")):
+                        raise ValueError("直播间开关必须是布尔值")
+                for key in ("rooms", "bots", "groups"):
+                    ids = [r.get("id") for r in cfg[key]]
+                    if len(set(ids)) != len(ids) or not all(ids):
+                        raise ValueError(f"{key} 中有空白或重复标识")
+                for room in cfg["rooms"]:
+                    int(room.get("dynamic_uid") or 0)
+                return cfg
+            if not isinstance(raw.get("rooms", {}), dict) or not isinstance(raw.get("at_all_usage", {}), dict):
+                raise ValueError("运行状态格式错误")
+            for rs in raw.get("rooms", {}).values():
+                if not isinstance(rs, dict) or not isinstance(rs.get("dynamics", {}), dict):
+                    raise ValueError("直播间状态格式错误")
+                int(rs.get("dynamics", {}).get("last_pub_ts") or 0)
+                if rs.get("live_status") not in (None, 0, 1) or not isinstance(rs.get("pending", []), list):
+                    raise ValueError("直播或补发状态错误")
+                for task in rs.get("pending", []):
+                    if not isinstance(task, dict):
+                        raise ValueError("补发记录格式错误")
+                    int(task.get("attempts", 0))
+                    time.localtime(float(task.get("expires", 0)))
+                    task.setdefault("_pid", new_id("retry"))
+            raw["history"] = [row for row in raw.get("history", [])
+                              if isinstance(row, list) and len(row) == 5][-200:]
+            return normalize_state(raw)
         except FileNotFoundError:
-            return None
-        except Exception as e:
-            self.load_error = "读取 %s 失败：%s" % (path.name, e)
-            try:
-                backup = path.with_name(path.name + ".broken-%s" % time.strftime("%Y%m%d-%H%M%S"))
-                shutil.copy2(path, backup)
-            except Exception:
-                pass
-            return None
+            raise
+        except Exception as exc:
+            raise DamagedFile(path, exc) from exc
+
+    @staticmethod
+    def backups(path):
+        return [path.with_name(path.name + suffix) for suffix in (".bak", ".bak.2", ".bak.3")]
+
+    @classmethod
+    def restore(cls, path, backup):
+        if backup not in cls.backups(path) or path.is_symlink():
+            raise ValueError("备份路径无效")
+        cls._read_checked(backup, path.name == "config.json")
+        if path.exists():
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".broken-", delete=False) as out:
+                out.write(path.read_bytes())
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            out.write(backup.read_bytes())
+        os.replace(out.name, path)
 
     def _load_config(self):
-        raw = self._read_json(self.config_path)
-        if not isinstance(raw, dict):
+        try:
+            cfg = self._read_checked(self.config_path, True)
+            self.load_error = "；".join(validate_config(cfg)[:2])
+            return cfg
+        except FileNotFoundError:
             return default_config()
-        return normalize_config(raw)
 
     def _load_state(self):
-        raw = self._read_json(self.state_path)
-        if not isinstance(raw, dict):
+        try:
+            return self._read_checked(self.state_path, False)
+        except FileNotFoundError:
             return default_state()
-        return normalize_state(raw)
 
     def reload_config(self):
         with self._lock:
@@ -63,9 +131,11 @@ class Store:
             self.state = self._load_state()
         return self.state
 
-    def state_copy(self):
+    def state_copy(self, include_history=True):
         with self._lock:
-            return copy.deepcopy(self.state)
+            if include_history:
+                return copy.deepcopy(self.state)
+            return copy.deepcopy({k:v for k,v in self.state.items() if k != "history"})
 
     def config_copy(self):
         with self._lock:
@@ -74,21 +144,36 @@ class Store:
     # ---------- 写 ----------
     def _write_json(self, path, obj):
         path = Path(path)
-        tmp = path.with_name(path.name + ".tmp")
+        tmp = None
         try:
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", newline="\n",
+                                             dir=path.parent, prefix=path.name+".", suffix=".tmp",
+                                             delete=False) as f:
+                tmp = Path(f.name)
                 json.dump(obj, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             if path.exists():
                 try:
-                    shutil.copy2(path, path.with_name(path.name + ".bak"))
-                except Exception:
-                    pass
-            os.replace(tmp, path)
+                    backups = self.backups(path)
+                    if path == self.config_path:
+                        for i in (2, 1):
+                            if backups[i-1].is_file():
+                                os.replace(backups[i-1], backups[i])
+                    shutil.copy2(path, backups[0])
+                except OSError as exc:
+                    raise OSError(f"无法备份 {path.name}，已保留原文件。") from exc
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise PermissionError(f"{path.name} 被占用或无写入权限，原文件已保留。")
+                    time.sleep(0.08)
         finally:
             try:
-                if tmp.exists():
+                if tmp and tmp.exists():
                     tmp.unlink()
             except Exception:
                 pass
@@ -99,12 +184,15 @@ class Store:
 
     def save_state(self):
         with self._lock:
+            if self._last_state == self.state and self.state_path.exists():
+                return
             self._write_json(self.state_path, self.state)
+            self._last_state = copy.deepcopy(self.state)
 
     def save_all(self):
         with self._lock:
             self._write_json(self.config_path, self.config)
-            self._write_json(self.state_path, self.state)
+            self.save_state()
 
     # ---------- 密钥 ----------
     def set_bot_secret(self, bot, secret):

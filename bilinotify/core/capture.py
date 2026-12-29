@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """通过 QQ 官方机器人网关事件捕获 group_openid（@机器人 即可）。"""
+from . import transport
 import asyncio
 import json
 import threading
@@ -98,7 +99,7 @@ class GroupCapture:
                 gw = gw_obj.get("url")
                 if not gw:
                     raise QQError("网关地址为空：%r" % (gw_obj,))
-                async with websockets.connect(gw, max_size=None, ping_interval=20,
+                async with websockets.connect(gw, proxy=None if transport.direct else True, max_size=None, ping_interval=20,
                                               ping_timeout=20, close_timeout=5) as ws:
                     self._ws = ws
                     self._loop = asyncio.get_running_loop()

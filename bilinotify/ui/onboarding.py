@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayou
                                QLabel, QListWidget, QListWidgetItem, QScrollArea,
                                QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
 
-from ..core import legacy, scheduler
+from ..core import scheduler
 from ..core.models import default_config, target_groups
 from . import widgets
 from .browser_panel import BrowserSelector
@@ -221,45 +221,11 @@ class OnboardingWizard(QDialog):
             f, fv = widgets.card_title(title_text)
             fv.addWidget(widgets.label(body, "hint", wrap=True))
             v.addWidget(f)
-        legacy_info = legacy.detect_legacy()
-        if legacy_info.get("available"):
-            lb = widgets.label("检测到旧版脚本配置：%s" % legacy_info.get("dir"), "hint", wrap=True)
-            v.addWidget(lb)
-            imp = widgets.button("从旧版脚本导入（可选）")
-            imp.clicked.connect(self._import_legacy)
-            v.addWidget(imp, 0, Qt.AlignLeft)
         v.addWidget(widgets.label("提示：QQ 群主需要在群设置中开启「机器人主动在群聊内发言」，"
                                   "否则主动推送会被 QQ 拒绝（错误码 40034105）。", "hint", wrap=True))
         v.addStretch(1)
         return w
 
-    def _import_legacy(self):
-        info = legacy.detect_legacy()
-        if not info.get("available"):
-            widgets.warn(self, "没有找到旧版配置", "未在 %s 找到旧版 config.json。" % info.get("dir"))
-            return
-        summary, problems = legacy.preview_legacy()
-        text = ("即将从旧版脚本导入并替换当前配置：\n\n"
-                "目录：%s\nAppID：%s\n直播间：%s（%s）\n群数量：%s\n"
-                % (summary.get("dir"), summary.get("appid"), summary.get("room_id"),
-                   summary.get("up_name"), summary.get("groups")))
-        if problems:
-            text += "\n注意：\n" + "\n".join("· " + p for p in problems)
-        if not widgets.confirm(self, "从旧版导入", text + "\n\n继续导入吗？"):
-            return
-        try:
-            res = legacy.apply_legacy_import(self.store)
-        except Exception as e:
-            widgets.warn(self, "导入失败", error_text(e))
-            return
-        self._changed()
-        msg = "已导入旧版配置。"
-        if res.get("warnings"):
-            msg += "\n\n提示：\n" + "\n".join("· " + w for w in res["warnings"])
-        widgets.info(self, "导入完成", msg)
-        self.accept()
-
-    # ------------------------------------------------------------ 1 机器人
     def _build_bots(self):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -662,7 +628,7 @@ class OnboardingWizard(QDialog):
             % (len(cfg.get("bots", [])), bots, len(cfg.get("groups", [])), groups,
                len(cfg.get("rooms", [])), rooms, btxt, s.get("poll_interval"),
                s.get("dynamic_poll_interval"), str(self.store.data_dir)))
-        self.autostart_check.setChecked(bool(s.get("autostart")) or scheduler.is_autostart_enabled())
+        self.autostart_check.setChecked(scheduler.is_autostart_enabled())
 
     def _finish(self):
         cfg = self.store.config

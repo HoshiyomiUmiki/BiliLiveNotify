@@ -201,11 +201,23 @@ def run_browser_screenshot(provider, path, html_path, png_path, profile_dir,
             os.remove(png_path)
         except Exception:
             pass
-    kwargs = {"timeout": timeout, "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE}
+    kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        p = subprocess.run(cmd, **kwargs)
+        with subprocess.Popen(cmd, **kwargs) as child:
+            try:
+                _, err = child.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt" and child.poll() is None:
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                                       timeout=5, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                child.kill()
+                raise
+            p = subprocess.CompletedProcess(cmd, child.returncode, stderr=err)
     except subprocess.TimeoutExpired:
         raise BrowserError("%s 截图超时（%ss）" % (PROVIDER_NAMES.get(provider, provider), timeout))
     except Exception as e:

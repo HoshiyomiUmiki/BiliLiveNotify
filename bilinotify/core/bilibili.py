@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from .transport import opener, open_api
 from datetime import datetime
 from http.cookiejar import Cookie, CookieJar
 from http.cookies import SimpleCookie
@@ -60,14 +61,14 @@ def _open_json(url, headers=None, timeout=20):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "Referer": "https://live.bilibili.com/",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with open_api(req, timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
-def fetch_room_info(room_id, timeout=20):
+def fetch_room_info(room_id, timeout=20, *, profile=True):
     """查询直播间基础信息（含 UP 名，尽力补齐）。"""
     room_id = int(room_id)
-    obj = _open_json("https://api.live.bilibili.com/room/v1/Room/get_info?room_id=%s" % room_id)
+    obj = _open_json("https://api.live.bilibili.com/room/v1/Room/get_info?room_id=%s" % room_id, timeout=timeout)
     if obj.get("code") != 0:
         raise BiliError("B 站返回 code=%s msg=%s" % (obj.get("code"), obj.get("message")))
     data = obj.get("data") or {}
@@ -77,11 +78,13 @@ def fetch_room_info(room_id, timeout=20):
     up_name = ""
     face = ""
     try:
-        info = fetch_up_info(uid, timeout=timeout)
+        info = fetch_up_info(uid, timeout=timeout) if profile else {}
         up_name = info.get("uname") or ""
         face = info.get("face") or ""
     except Exception:
         pass
+    if data.get("live_status") not in (0, 1, 2, "0", "1", "2"):
+        raise BiliError("直播状态缺失或无效")
     return {
         "room_id": int(data.get("room_id") or room_id),
         "uid": uid,
@@ -95,7 +98,7 @@ def fetch_room_info(room_id, timeout=20):
 
 
 def fetch_up_info(uid, timeout=20):
-    obj = _open_json("https://api.live.bilibili.com/live_user/v1/Master/info?uid=%s" % int(uid))
+    obj = _open_json("https://api.live.bilibili.com/live_user/v1/Master/info?uid=%s" % int(uid), timeout=timeout)
     if obj.get("code") != 0:
         raise BiliError("Master info code=%s msg=%s" % (obj.get("code"), obj.get("message")))
     info = ((obj.get("data") or {}).get("info") or {})
@@ -284,7 +287,7 @@ class BiliDynamicClient:
 
     def _new_opener(self, warmup=True):
         self.jar = CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.opener = opener(urllib.request.HTTPCookieProcessor(self.jar))
         self.opener.addheaders = [("User-Agent", BILI_UA), ("Referer", "https://www.bilibili.com/")]
         if self.cookie:
             self._install_cookies(self.cookie)

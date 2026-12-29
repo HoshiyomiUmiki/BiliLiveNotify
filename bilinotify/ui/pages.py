@@ -132,6 +132,8 @@ class DashboardPage(QWidget):
         left.addWidget(self.state_title)
         self.state_sub = widgets.label("", "hint", wrap=True)
         left.addWidget(self.state_sub)
+        self.health_label = widgets.label("", "hint", wrap=True)
+        left.addWidget(self.health_label)
         hh.addLayout(left, 1)
         self.state_badge = widgets.label("—", badge="gray")
         hh.addWidget(self.state_badge, 0, Qt.AlignTop)
@@ -198,7 +200,7 @@ class DashboardPage(QWidget):
     # ------------------------------------------------------------ 刷新
     def refresh(self):
         cfg = self.store.config_copy()
-        state = self.store.state_copy()
+        state = self.store.state_copy(include_history=False)
         rooms = cfg.get("rooms", [])
         botmap = {b.get("id"): b for b in cfg.get("bots", [])}
         running = self.engine.is_running()
@@ -231,6 +233,25 @@ class DashboardPage(QWidget):
             self.state_title.setText("通知服务未运行")
             self.state_sub.setText("请检查「设置」或重启程序；查看「运行日志」可获得更多信息。")
             widgets.set_badge(self.state_badge, "已停止", "red")
+        if hasattr(self.engine, "health"):
+            status, bots = self.engine.health()
+            parts = []
+            for key, title in (("live", "直播"), ("dynamic", "动态")):
+                records = [v for (rid, kind),v in status.items() if kind == key]
+                if records:
+                    errors = sum(x[0] != "正常" for x in records)
+                    parts.append(title + ("异常 %d" % errors if errors else "正常") + " " +
+                                 time.strftime("%H:%M:%S", time.localtime(max(x[1] for x in records))))
+            unavailable = sum(bots.get(b["id"]) in ("密钥不可用", "发送异常", "验证失败") for b in cfg["bots"] if b.get("enabled", True))
+            waiting = sum(len(rs.get("pending", [])) for rs in state["rooms"].values())
+            parts.extend([f"待补发 {waiting}", f"异常机器人 {unavailable}"])
+            self.health_label.setText("  ·  ".join(parts))
+            if running and getattr(self.engine,"offline",False):
+                self.state_title.setText("等待网络恢复")
+                widgets.set_badge(self.state_badge, "离线", "gray")
+            elif unavailable and running:
+                self.state_title.setText("服务运行中，机器人异常")
+                widgets.set_badge(self.state_badge, "请查看通知中心", "red")
         if sig == self._sig:
             return
         self._sig = sig
@@ -326,8 +347,12 @@ class RoomsPage(QWidget):
 
     def refresh(self):
         cfg = self.store.config_copy()
-        state = self.store.state_copy()
+        state = self.store.state_copy(include_history=False)
         rooms = cfg.get("rooms", [])
+        signature = (cfg, state)
+        if getattr(self, "_room_signature", None) == signature:
+            return
+        self._room_signature = signature
         self.empty.setVisible(not rooms)
         self.table.setVisible(bool(rooms))
         self.table.setRowCount(len(rooms))

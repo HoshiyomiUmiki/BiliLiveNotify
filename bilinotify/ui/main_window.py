@@ -12,6 +12,12 @@ from .. import APP_DISPLAY_NAME, APP_VERSION
 from ..core import models, scheduler
 from . import widgets
 from .icon import app_icon
+from .activity import ActivityPage
+from .environment import EnvironmentPage
+from .workers import run_async
+from ..core import support, transport
+import time
+import ctypes
 from .onboarding import OnboardingWizard
 from .pages import BotsPage, DashboardPage, GroupsPage, RoomsPage
 from .pages_settings import HelpPage, LogsPage, SettingsPage
@@ -31,18 +37,26 @@ class MainWindow(QMainWindow):
         self._tray_hint_shown = False
         self.start_hidden = bool(start_minimized)
 
-        self.setWindowTitle("%s · Bili Live Notify" % APP_DISPLAY_NAME)
+        self.setWindowTitle("%s · Umiki-Fairy" % APP_DISPLAY_NAME)
         self.setWindowIcon(app_icon())
         self.resize(1260, 820)
         self.setMinimumSize(1080, 700)
 
+        self._taskbar_message = ctypes.windll.user32.RegisterWindowMessageW("TaskbarCreated")
+        self._last_clock = (time.time(), time.monotonic())
+        self._checking_network = False
+        self._last_reconnect = -1000
+        self._last_online = support.online()
         self._build_ui()
         self._build_tray()
 
+        self.system_timer = QTimer(self)
+        self.system_timer.setInterval(15000)
+        self.system_timer.timeout.connect(self._system_tick)
+        self.system_timer.start()
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self._tick)
-        self.timer.start()
 
         app = QApplication.instance()
         if app is not None:
@@ -78,7 +92,7 @@ class MainWindow(QMainWindow):
         namecol = QVBoxLayout()
         namecol.setSpacing(0)
         namecol.addWidget(widgets.label(APP_DISPLAY_NAME, "appname"))
-        namecol.addWidget(widgets.label("Bili Live Notify", "appsub"))
+        namecol.addWidget(widgets.label("Umiki-Fairy", "appsub"))
         brand.addLayout(namecol)
         brand.addStretch(1)
         sv.addLayout(brand)
@@ -89,7 +103,9 @@ class MainWindow(QMainWindow):
             ("rooms", "直播间"),
             ("bots", "机器人"),
             ("groups", "QQ 群组"),
+            ("activity", "通知中心"),
             ("settings", "设置"),
+            ("environment", "环境自检"),
             ("logs", "运行日志"),
             ("help", "帮助与说明"),
         ]
@@ -137,7 +153,9 @@ class MainWindow(QMainWindow):
             "rooms": RoomsPage(self),
             "bots": BotsPage(self),
             "groups": GroupsPage(self),
+            "activity": ActivityPage(self),
             "settings": SettingsPage(self),
+            "environment": EnvironmentPage(self),
             "logs": LogsPage(self),
             "help": HelpPage(self),
         }
@@ -218,19 +236,26 @@ class MainWindow(QMainWindow):
             running = self.engine.is_running()
         except Exception:
             running = False
-        if running:
+        health = self.engine.health()[1] if hasattr(self.engine, "health") else {}
+        broken = any(health.get(b["id"]) in ("密钥不可用", "发送异常", "验证失败") for b in self.store.config["bots"] if b.get("enabled", True))
+        if running and getattr(self.engine, "offline", False):
+            self.side_status.setText("● 等待网络恢复")
+        elif running and broken:
+            self.side_status.setText("● 机器人异常")
+            self.side_status.setStyleSheet("color:#B45309; font-weight:600;")
+        elif running:
             self.side_status.setText("● 服务运行中")
             self.side_status.setStyleSheet("font-size:12px;font-weight:600;color:#0F9D58;")
         else:
             self.side_status.setText("● 服务已停止")
             self.side_status.setStyleSheet("font-size:12px;font-weight:600;color:#B45309;")
         try:
-            cfg = self.store.config_copy()
+            cfg = self.store.config
             bots = sum(1 for b in cfg.get("bots", []) if b.get("enabled", True))
             rooms = sum(1 for r in cfg.get("rooms", []) if r.get("enabled", True))
             self.side_detail.setText("机器人 %d · 直播间 %d" % (bots, rooms))
             self.tray.setToolTip("%s\n%s\n机器人 %d · 直播间 %d" % (
-                APP_DISPLAY_NAME, "服务运行中" if running else "服务已停止", bots, rooms))
+                APP_DISPLAY_NAME, self.side_status.text(), bots, rooms))
         except Exception:
             self.side_detail.setText("")
 
@@ -238,15 +263,20 @@ class MainWindow(QMainWindow):
         try:
             cfg = self.store.config_copy()
             settings = cfg.get("settings", {})
+            if hasattr(self.engine, "health"):
+                health = self.engine.health()[1]
+                if any(health.get(b["id"]) == "密钥不可用" for b in cfg["bots"] if b.get("enabled", True)):
+                    self.banner.show_message("部分机器人无法读取密钥，请在机器人页面重新填写 AppSecret。")
+                    return
+            if self.store.load_error:
+                self.banner.show_message(self.store.load_error)
+                return
             if models.onboarding_needed(cfg):
                 btn = widgets.button("开始引导", "primary")
                 btn.clicked.connect(lambda: self.start_onboarding())
                 self.banner.show_message(
                     "欢迎使用 %s。先按引导接入官方 QQ 机器人、QQ 群和要监听的 B 站直播间。" % APP_DISPLAY_NAME,
                     [btn])
-                return
-            if self.store.load_error:
-                self.banner.show_message("读取配置时遇到错误（已备份并重置）：%s" % self.store.load_error)
                 return
             lt = scheduler.legacy_task_state()
             if lt in ("running", "idle"):
@@ -260,7 +290,93 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.log.exception("更新顶部提示失败：%s", e)
 
+    def nativeEvent(self, event_type, message):
+        from ctypes.wintypes import MSG
+        msg = MSG.from_address(int(message))
+        if msg.message == getattr(self, "_taskbar_message", -1) and msg.message:
+            QTimer.singleShot(1000, self._restore_tray)
+        elif msg.message == 0x0218 and msg.wParam in (7, 18):
+            QTimer.singleShot(1500, self._resume)
+        return super().nativeEvent(event_type, message)
+
+    def _restore_tray(self, attempt=0):
+        if self._shutdown_done or not hasattr(self, "tray"):
+            return
+        self.tray.hide()
+        self.tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+        self.tray_usable = False
+        if self.tray_available:
+            self.tray.show()
+            self.tray_usable, self.tray_error = probe_tray_registration(self.winId(), APP_DISPLAY_NAME)
+        if not self.tray_usable:
+            if attempt < 3:
+                QTimer.singleShot(2500, lambda: self._restore_tray(attempt + 1))
+            elif not self.isVisible():
+                self.showMinimized()
+
+    def _resume(self):
+        if not self._shutdown_done and self.engine.is_running():
+            self._system_tick(True)
+
+    def _system_tick(self, resume=False):
+        wall, mono = time.time(), time.monotonic()
+        old_wall, old_mono = self._last_clock
+        self._last_clock = wall, mono
+        if abs((wall-old_wall) - (mono-old_mono)) > 90:
+            self.log.warning("系统时间发生跳变，请检查时间同步设置。")
+            self.show_toast("系统时间有较大变化，建议运行环境自检。", 15000)
+        if self._shutdown_done or not self.engine.is_running() or self._checking_network:
+            return
+        if not self.store.config.get("bots") and not self.store.config.get("rooms"):
+            return
+        connected = support.online()
+        changed = connected != self._last_online
+        self._last_online = connected
+        resume = resume or mono-old_mono > 45
+        if not (changed or resume or self.engine.offline or transport.failed):
+            return
+        if not changed and not self.engine.offline and mono-self._last_reconnect < (5 if resume else 60):
+            return
+        self._checking_network = True
+        def finished(ok):
+            self._checking_network = False
+            if self._shutdown_done or not self.engine.is_running():
+                return
+            if ok:
+                self._last_reconnect = time.monotonic()
+                transport.failed = False
+                self.engine.reconnect()
+                self.show_toast("网络会话已刷新，正在同步最新状态。")
+            elif not self.engine.offline:
+                self.engine.offline = True
+                self.engine._wake.set()
+                self.log.warning("接口暂时不可用，等待网络恢复。")
+        run_async(lambda: support.recoverable(self.engine, True), finished, lambda exc: finished(False))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, "timer") and not self.isMinimized():
+            self.timer.start()
+            self._tick()
+
+    def hideEvent(self, event):
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        from PySide6.QtCore import QEvent
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "timer"):
+            if self.isMinimized():
+                self.timer.stop()
+            elif self.isVisible():
+                self.timer.start()
+                self._tick()
+
     def _tick(self):
+        if not self.isVisible() or self.isMinimized():
+            return
         self._update_sidebar()
         page = self.stack.currentWidget()
         fn = getattr(page, "tick", None)
@@ -347,6 +463,7 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        self.system_timer.stop()
         try:
             self.timer.stop()
         except Exception:
@@ -382,7 +499,7 @@ class MainWindow(QMainWindow):
                 try:
                     self.tray.showMessage(APP_DISPLAY_NAME,
                                           "程序仍在后台运行。若在 Windows 11 看不到图标，请点击任务栏右下角 ^，"
-                                          "在隐藏的图标中找到蓝色铃铛（可固定到任务栏）；双击可恢复窗口，右键可退出。",
+                                          "在隐藏的图标中找到粉色猫咪（可固定到任务栏）；双击可恢复窗口，右键可退出。",
                                           QSystemTrayIcon.Information, 5000)
                 except Exception:
                     pass

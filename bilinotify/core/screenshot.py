@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """动态卡片 HTML、浏览器无头截图与裁剪。"""
 import html
+import threading
+from pathlib import Path
+from .jobs import checkpoint
 import os
 import shutil
 import tempfile
@@ -84,7 +87,10 @@ a{color:#00a1d6;text-decoration:none;}
 def crop_whitespace(png_path):
     try:
         from PIL import Image
-        im = Image.open(png_path).convert("RGB")
+        with Image.open(png_path) as src:
+            if src.width * src.height > 16000000:
+                return png_path
+            im = src.convert("RGB")
         w, h = im.size
         px = im.load()
         last = -1
@@ -104,24 +110,92 @@ def crop_whitespace(png_path):
     return png_path
 
 
+_render_lock = threading.Lock()
+_cards = {}
+
+
 def render_dynamic_card(d, browser, max_images=4, timeout=90, logger=None):
+    with _render_lock:
+        checkpoint()
+        last = None
+        for candidate in candidates(browser):
+            checkpoint()
+            try:
+                result = _render(d, candidate, max_images, timeout, logger)
+                remember(candidate, True)
+                return result
+            except (browser_mod.BrowserError, OSError) as exc:
+                last = exc
+                remember(candidate, False)
+                get_logger("bilinotify.screenshot").warning("截图失败，尝试其他浏览器：%s", candidate.get("name"))
+        raise browser_mod.BrowserError(str(last or "未找到可用浏览器"))
+
+
+_bad_until = {}
+last_browser = ""
+
+
+def remember(candidate, success):
+    global last_browser
+    if success:
+        last_browser = candidate.get("name") or candidate["provider"]
+        _bad_until.pop(candidate["path"], None)
+    else:
+        last_browser = "截图失败，使用备用消息"
+        _bad_until[candidate["path"]] = time.monotonic() + 600
+
+
+def candidates(first):
+    seen = set()
+    delayed = []
+    def choices():
+        if first:
+            yield first
+        yield from browser_mod.detect_browsers(with_version=False)
+    for item in choices():
+        path = item["path"]
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        if time.monotonic() < _bad_until.get(path, 0):
+            delayed.append(item)
+        else:
+            yield item
+    yield from delayed
+
+
+def _render(d, browser, max_images, timeout, logger):
     """渲染动态卡片；返回 (png_path, tmp_dir)。没有可用浏览器时抛 BrowserError。"""
     log = logger or get_logger("bilinotify.screenshot")
     if not browser or not browser.get("path") or not os.path.isfile(browser["path"]):
         raise browser_mod.BrowserError("未找到可用浏览器，已跳过卡片截图")
     base = temp_dir()
     os.makedirs(base, exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix="dyn_%s_" % (d.get("id") or "x"), dir=base)
+    tmp = tempfile.mkdtemp(prefix="dyn_card_", dir=base)
     try:
         html_path = os.path.join(tmp, "card.html")
         png_path = os.path.join(tmp, "card.png")
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(build_card_html(d, max_images=max_images))
+        page = build_card_html(d, max_images=max_images)
+        key = (browser["path"], page)
+        now = time.monotonic()
+        for old in list(_cards):
+            if _cards[old][0] <= now:
+                del _cards[old]
+        if key in _cards:
+            Path(png_path).write_bytes(_cards[key][1])
+            return png_path, tmp
+        Path(html_path).write_text(page, encoding="utf8")
         browser_mod.run_browser_screenshot(
             browser["provider"], browser["path"], html_path, png_path,
             os.path.join(tmp, "profile"), width=720, height=1400,
             timeout=timeout, logger=log)
         crop_whitespace(png_path)
+        if os.path.getsize(png_path) > 10 * 1024**2:
+            raise browser_mod.BrowserError("截图过大，已切换为备用消息")
+        if os.path.getsize(png_path) <= 1024**2:
+            if len(_cards) >= 3:
+                del _cards[next(iter(_cards))]
+            _cards[key] = (time.monotonic() + 120, Path(png_path).read_bytes())
         return png_path, tmp
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -129,6 +203,11 @@ def render_dynamic_card(d, browser, max_images=4, timeout=90, logger=None):
 
 
 def test_browser_screenshot(browser, out_path, timeout=40, logger=None):
+    with _render_lock:
+        return _test_browser(browser, out_path, timeout, logger)
+
+
+def _test_browser(browser, out_path, timeout, logger):
     """用一张内置测试页验证浏览器截图能力；返回 (ok, error_or_png)。"""
     log = logger or get_logger("bilinotify.screenshot")
     tmp = tempfile.mkdtemp(prefix="bln_browser_test_", dir=temp_dir())
@@ -143,7 +222,7 @@ h1{font-size:34px;margin:18px 0 8px;} p{font-size:19px;line-height:1.8;color:#4b
 .box{margin-top:26px;padding:20px;border-radius:16px;background:#eaf3ff;border:1px solid #c9ddff;}
 .mono{font-family:Consolas,monospace;font-size:15px;color:#33507a;margin-top:14px;}
 </style></head><body><div class="card">
-<div><span class="dot"></span><b style="font-size:17px;color:#0f955d;">BiliLiveNotify 渲染正常</b></div>
+<div><span class="dot"></span><b style="font-size:17px;color:#0f955d;">海月Fairy 渲染正常</b></div>
 <h1>浏览器截图测试</h1>
 <p>这张测试图片由当前选择的浏览器无头渲染生成。<br>只要能看见完整的中文文字和圆角卡片，就说明卡片截图可用。</p>
 <div class="box"><b>Chrome · Edge · Firefox</b><div class="mono">%s · %s · %s</div></div>

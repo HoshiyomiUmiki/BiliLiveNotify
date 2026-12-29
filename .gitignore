@@ -23,6 +23,10 @@ BiliLiveNotifyData/
 config.json
 state.json
 app.lock
+config.json.*
+state.json.*
+app.log.*
+/tmp/
 
 # Private development screenshots; publish only docs/screenshots
 /screenshots/
@@ -32,3 +36,5 @@ docs/screenshots/*.tmp
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+release-v*/

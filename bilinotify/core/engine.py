@@ -4,6 +4,7 @@
 每个直播间独立保存状态：live_status / started_at / dynamics 基线 / pending。
 调度线程只负责按间隔把任务交给守护线程；同一房间同一类任务不重叠。
 """
+from . import transport
 import copy
 import io
 import os
@@ -14,6 +15,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from .jobs import Workers, Superseded, checkpoint, scope
 from . import bilibili, browser as browser_mod, screenshot as shot_mod
 from .bilibili import (BiliDynamicClient, BiliRisk, dynamic_text, fmt_duration,
                        BiliFeedError, id_key, is_live_rcmd, is_video_dynamic,
@@ -35,15 +37,22 @@ class NotificationEngine:
                  browser_resolver=None, logger=None):
         self.store = store
         self.log = logger or get_logger("bilinotify.engine")
-        self._room_fetcher = room_fetcher or bilibili.fetch_room_info
+        self._room_fetcher = room_fetcher or self._fetch_live
+        self._profiles = {}
+        self._workers = {"live": Workers("live", 8), "dynamic": Workers("dynamic", 4)}
+        self._health = {}
+        self._bot_health = {}
+        self._image_cache = threading.local()
+        self._last_summary = {}
+        self._bot_failures = {}
         self._dynamic_factory = dynamic_factory
         self._browser_resolver = browser_resolver or (
             lambda settings: browser_mod.resolve_browser(settings.get("browser") or {}))
         self._lock = threading.RLock()
         self._state_lock = store._lock
-        self._pending_lock = threading.RLock()
-        self._flush_lock = threading.Lock()
+        self._flushing = set()
         self._at_all_reserved = set()
+        self._at_owners = {}
         self.config = copy.deepcopy(store.config)
         self._clients = {}
         self._dyn_clients = {}
@@ -56,6 +65,7 @@ class NotificationEngine:
         self._scheduler = None
         self._gen = 0
         self._build_clients()
+        self.offline = False
 
     # ------------------------------------------------------------ 生命周期
     def _make_client(self, bot, cfg):
@@ -63,8 +73,13 @@ class NotificationEngine:
             return None
         try:
             secret = self.store.bot_secret(bot)
+            if not secret:
+                raise ValueError("密钥为空")
+            self._bot_failures.pop(bot["id"], None)
+            self._bot_health[bot["id"]] = "未验证"
             return QQClient(bot.get("id") or "bot", bot.get("appid"), secret, logger=self.log)
         except Exception as e:
+            self._bot_health[bot["id"]] = "密钥不可用"
             self.log.error("初始化机器人「%s」失败：%s", bot.get("name") or bot.get("id"), e)
             return None
 
@@ -88,7 +103,6 @@ class NotificationEngine:
             self._stop = stop
             self._next_live = {}
             self._next_dyn = {}
-            self._running = set()
             self._scheduler = threading.Thread(target=self._scheduler_loop, args=(stop, gen),
                                                name="notify-scheduler", daemon=True)
             self._scheduler.start()
@@ -100,7 +114,6 @@ class NotificationEngine:
             self._stop.set()
             self._wake.set()
             sched = self._scheduler
-            self._running = set()
         if sched:
             sched.join(timeout=2)
         self.log.info("通知引擎已停止")
@@ -110,18 +123,112 @@ class NotificationEngine:
             return bool(self._scheduler and self._scheduler.is_alive())
 
     def reload(self):
-        """配置保存后调用：重建 bot 客户端、清空动态客户端缓存并立即重新调度。"""
+        """保留未改变的账号、动态客户端、退避和到期时间。"""
         with self._lock:
-            self.config = copy.deepcopy(self.store.config)
-            self._build_clients()
-            self._dyn_clients = {}
-            self._dyn_backoff = {}
-            self._next_live = {}
-            self._next_dyn = {}
+            old = self.config
+            cfg = self.store.config_copy() if hasattr(self.store, "config_copy") else copy.deepcopy(self.store.config)
+            self.config = cfg
+            clients = {}
+            for bot in cfg["bots"]:
+                bid = bot["id"]
+                if not bot.get("enabled", True):
+                    continue
+                prior = bot_by_id(old, bid) or {}
+                same = all(prior.get(k) == bot.get(k) for k in ("appid", "secret_dpapi"))
+                client = self._clients.get(bid) if same else None
+                client = client or self._make_client(bot, cfg)
+                if client:
+                    clients[bid] = client
+            self._clients = clients
+            for bid, failures in self._bot_failures.items():
+                failures.intersection_update(g.get("openid") for g in cfg["groups"]
+                                             if g["bot_id"] == bid and g.get("enabled", True))
+                if not failures and self._bot_health.get(bid) == "发送异常":
+                    self._bot_health[bid] = "未验证"
+            active = {r["id"]: r for r in active_rooms(cfg)}
+            for kind, schedule, setting in (("live", self._next_live, "poll_interval"),
+                                            ("dynamic", self._next_dyn, "dynamic_poll_interval")):
+                for rid in list(schedule):
+                    if rid not in active or old["settings"][setting] != cfg["settings"][setting]:
+                        schedule.pop(rid)
+            for rid in set(self._dyn_clients) | set(self._dyn_backoff):
+                before = room_by_id(old, rid) or {}
+                after = active.get(rid, {})
+                changed = (before.get("dynamic_uid") or before.get("uid")) != (after.get("dynamic_uid") or after.get("uid"))
+                if changed or rid not in active:
+                    self._dyn_backoff.pop(rid, None)
+                if changed or rid not in active or any(
+                    old["settings"]["dynamics"].get(k) != cfg["settings"]["dynamics"].get(k)
+                    for k in ("bili_cookie", "feed_retries", "retry_delay")):
+                    self._dyn_clients.pop(rid, None)
+            self._health = {k:v for k,v in self._health.items() if k[0] in active}
+            with self._state_lock:
+                dirty = False
+                for rid, st in self.store.state.get("rooms", {}).items():
+                    queue = st.get("pending", [])
+                    keep = [it for it in queue if self._allowed(active.get(rid), cfg, it)]
+                    if len(keep) != len(queue):
+                        st["pending"] = keep
+                        dirty = True
+                if dirty:
+                    self._save_state()
         self._wake.set()
-        self.log.info("配置已重新加载，机器人 %s 个、群 %s 个、直播间 %s 个",
-                      len(self.config.get("bots", [])), len(self.config.get("groups", [])),
-                      len(self.config.get("rooms", [])))
+
+    def _fetch_live(self, rid):
+        now = time.monotonic()
+        until, name = self._profiles.get(rid, (0, ""))
+        info = bilibili.fetch_room_info(rid, profile=False)
+        if now >= until and not any(str(r.get("room_id")) == str(rid) and r.get("up_name")
+                                     for r in self.config["rooms"]):
+            try:
+                name = bilibili.fetch_up_info(info["uid"], timeout=4)["uname"]
+            except Exception:
+                pass
+            self._profiles[rid] = (now + (21600 if name else 300), name)
+        info["up_name"] = name
+        return info
+
+    def _mark(self, room, kind, status):
+        with self._lock:
+            self._health[room["id"], kind] = (status, time.time())
+
+    def health(self):
+        with self._lock:
+            return self._health.copy(), self._bot_health.copy()
+
+    def _record(self, room, kind, group, result):
+        with self._state_lock:
+            rows = self.store.state.setdefault("history", [])
+            rows.append([time.strftime("%m-%d %H:%M:%S"), str(room.get("up_name") or room["room_id"]),
+                         kind, group.get("name") or "未命名群", result])
+            del rows[:-200]
+        with self._lock:
+            bid = room["bot_id"]
+            failures = self._bot_failures.setdefault(bid, set())
+            if result == "成功":
+                failures.discard(group.get("openid"))
+            else:
+                failures.add(group.get("openid"))
+            self._bot_health[bid] = "发送异常" if failures else "发送成功"
+
+    @staticmethod
+    def _allowed(room, cfg, item):
+        if not room or not isinstance(item, dict) or room.get("bot_id") != item.get("bot_id"):
+            return False
+        kind = item.get("kind") or str(item.get("key", "")).split(":")[0]
+        flag = {"open":"enable_live", "close":"enable_live", "video":"enable_videos",
+                "dynamic":"enable_dynamics"}.get(kind)
+        return bool(flag and room.get(flag, True) and any(
+            g.get("id") == item.get("group_id") and g.get("openid") == item.get("openid")
+            for g in target_groups(cfg, room)))
+
+    def _summary(self, key, message, *args):
+        now = time.monotonic()
+        if now >= self._last_summary.get(key, 0):
+            self._last_summary[key] = now + 600
+            self.log.info(message, *args)
+        else:
+            self.log.debug(message, *args)
 
     def _client_for(self, bot_id):
         with self._lock:
@@ -129,6 +236,8 @@ class NotificationEngine:
         if c:
             return c
         bot = bot_by_id(self.config, bot_id)
+        if self._bot_health.get(bot_id) == "密钥不可用":
+            return None
         c = self._make_client(bot, self.config)
         if c:
             with self._lock:
@@ -136,6 +245,32 @@ class NotificationEngine:
         return c
 
     # ------------------------------------------------------------ 调度
+    def reconnect(self):
+        """重新建立网络会话，保留去重基线和风控退避。"""
+        with self._lock:
+            transport.reset(self.config["settings"].get("proxy_mode"))
+            self._dyn_clients.clear()
+            self._build_clients()
+            self.offline = False
+            clients = list(self._clients.items())
+        self.request_poll()
+        if clients and self.is_running():
+            threading.Thread(target=self._refresh_tokens, args=(clients,), daemon=True,
+                             name="reconnect-verify").start()
+
+    def _refresh_tokens(self, clients):
+        for bid, client in clients:
+            if self._stop.is_set() or self._clients.get(bid) is not client:
+                continue
+            try:
+                client.token()
+                status = "已验证"
+            except Exception:
+                status = "验证失败"
+            with self._lock:
+                if self._clients.get(bid) is client and self._bot_health.get(bid) == "未验证":
+                    self._bot_health[bid] = status
+
     def request_poll(self, room_id=None, kind=None):
         """kind: None / 'live' / 'dynamic'；room_id=None 表示所有房间。立即唤醒调度。"""
         with self._lock:
@@ -150,16 +285,18 @@ class NotificationEngine:
         self._wake.set()
 
     def _scheduler_loop(self, stop, gen):
-        started = time.time()
+        started = time.monotonic()
         while not stop.is_set():
+            self._wake.clear()
+            deadline = None
             try:
                 with self._lock:
                     cfg = self.config
                     settings = cfg.get("settings") or {}
                     live_iv = max(5, int(settings.get("poll_interval", 10)))
                     dyn_iv = max(30, int(settings.get("dynamic_poll_interval", 60)))
-                    active = active_rooms(cfg)
-                    now = time.time()
+                    active = [] if self.offline else active_rooms(cfg)
+                    now = time.monotonic()
                     for idx, room in enumerate(active):
                         rid = room["id"]
                         if room.get("enable_live", True):
@@ -170,6 +307,8 @@ class NotificationEngine:
                             if now >= due and ("live", rid) not in self._running:
                                 self._next_live[rid] = now + live_iv
                                 self._submit_locked("live", room, cfg, gen)
+                            if ("live", rid) not in self._running:
+                                deadline = min(deadline or float("inf"), self._next_live[rid])
                         if room.get("enable_dynamics", True) or room.get("enable_videos", True):
                             due = self._next_dyn.get(rid)
                             if due is None:
@@ -178,35 +317,57 @@ class NotificationEngine:
                             if now >= due and ("dynamic", rid) not in self._running:
                                 self._next_dyn[rid] = now + dyn_iv
                                 self._submit_locked("dynamic", room, cfg, gen)
+                            if ("dynamic", rid) not in self._running:
+                                deadline = min(deadline or float("inf"), self._next_dyn[rid])
             except Exception:
                 self.log.exception("scheduler loop error")
-            self._wake.wait(0.25)
-            self._wake.clear()
+                deadline = time.monotonic() + 1
+            if not stop.is_set():
+                self._wake.wait(None if deadline is None else max(0, deadline - time.monotonic()))
 
     def _submit_locked(self, kind, room, cfg, gen):
         key = (kind, room["id"])
         if key in self._running:
             return
         self._running.add(key)
-        room_copy = copy.deepcopy(room)
-        t = threading.Thread(target=self._job_wrapper,
-                             args=(gen, key, kind, room_copy, cfg),
-                             name="notify-%s-%s" % (kind, room["id"]), daemon=True)
-        t.start()
+        try:
+            self._workers[kind].submit(self._job_wrapper, gen, key, kind, room, cfg)
+        except Exception:
+            self._running.discard(key)
+            raise
 
     def _job_wrapper(self, gen, key, kind, room, cfg):
+        def valid():
+            if gen != self._gen or self._stop.is_set():
+                return False
+            current = self.config
+            if cfg is current:
+                return True
+            return (room == room_by_id(current, room["id"]) and
+                    (kind != "dynamic" or cfg["settings"]["dynamics"].get("bili_cookie") == current["settings"]["dynamics"].get("bili_cookie")) and
+                    bot_by_id(cfg, room["bot_id"]) == bot_by_id(current, room["bot_id"]) and
+                    target_groups(cfg, room) == target_groups(current, room))
+        self._image_cache.sizes = {}
         try:
-            if kind == "live":
-                self._poll_live(room, cfg)
-            else:
-                self._poll_dynamic(room, cfg)
-        except Exception as e:
-            self.log.error("%s 任务失败（房间 %s）：%s", kind, room.get("room_id"), e)
-            self.log.debug("task failure detail", exc_info=True)
-        finally:
+            with scope(valid):
+                if kind == "live":
+                    self._poll_live(room, cfg)
+                else:
+                    self._poll_dynamic(room, cfg)
+        except Superseded:
             with self._lock:
-                if self._gen == gen:
-                    self._running.discard(key)
+                for pair, owner in list(self._at_owners.items()):
+                    if owner == threading.get_ident():
+                        self._release_at_all(*pair, kind)
+            self.log.debug("忽略已取消任务 %s", key)
+        except Exception as e:
+            self._mark(room, kind, "异常")
+            self.log.error("%s 任务失败（房间 %s）：%s", kind, room.get("room_id"), e)
+        finally:
+            self._image_cache.sizes = {}
+            with self._lock:
+                self._running.discard(key)
+            self._wake.set()
 
     # ------------------------------------------------------------ 通用
     @staticmethod
@@ -255,6 +416,7 @@ class NotificationEngine:
                               bot_id, openid, kind)
                 return False
             self._at_all_reserved.add(key)
+            self._at_owners[key] = threading.get_ident()
         self.log.info("@全体额度已预留：bot=%s group=%s kind=%s day=%s",
                       bot_id, openid, kind, today)
         return True
@@ -265,6 +427,7 @@ class NotificationEngine:
         today = self._at_all_day()
         with self._lock:
             self._at_all_reserved.discard(key)
+            self._at_owners.pop(key, None)
             with self._state_lock:
                 usage = self.store.state.setdefault("at_all_usage", {})
                 if not isinstance(usage, dict):
@@ -283,6 +446,7 @@ class NotificationEngine:
         """消息在真正发出前失败：释放内存预留，不写已用日期。"""
         with self._lock:
             self._at_all_reserved.discard((str(bot_id), str(openid)))
+            self._at_owners.pop((str(bot_id), str(openid)), None)
         self.log.info("@全体额度已释放（消息未发出）：bot=%s group=%s kind=%s",
                       bot_id, openid, kind)
 
@@ -328,7 +492,7 @@ class NotificationEngine:
                 "User-Agent": bilibili.BILI_UA,
                 "Referer": "https://www.bilibili.com/",
             })
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with transport.open_other(req, timeout=15) as r:
                 data = r.read(limit + 1)
             if len(data) > limit:
                 return None
@@ -338,7 +502,7 @@ class NotificationEngine:
             return None
 
     def _send_markdown_notice(self, client, openid, text, image_url="", image_data=None,
-                              filename="notice.png", alt="B站直播通知", at_all=False,
+                              filename="notice.png", alt="海月Fairy", at_all=False,
                               on_send_attempt=None):
         """发送一条 Markdown：图片在上 →（可选 @全体）→ 文案。
 
@@ -359,8 +523,11 @@ class NotificationEngine:
                 uploaded_id = (res or {}).get("image_id")
                 size = self._image_size(image_data)
             elif url:
-                blob = self._fetch_image_bytes(url)
-                size = self._image_size(blob) if blob else None
+                sizes = getattr(self._image_cache, "sizes", {})
+                if url not in sizes:
+                    blob = self._fetch_image_bytes(url)
+                    sizes[url] = self._image_size(blob) if blob else None
+                size = sizes[url]
             if url:
                 content = self._markdown_image(alt, url, size)
                 if at_all:
@@ -386,12 +553,14 @@ class NotificationEngine:
                     self.log.debug("删除图文素材失败（不影响已发送消息）：%s", e)
 
     # ------------------------------------------------------------ pending（仅开播/下播）
-    def _queue_pending(self, room_id, bot_id, event_key, text, cover_url, target):
+    def _queue_pending(self, room_id, bot_id, event_key, text, cover_url, target, kind=None, session=""):
         now = time.time()
         item = {
             "_pid": uuid.uuid4().hex,
             "bot_id": bot_id,
             "key": event_key,
+            "kind": kind or event_key,
+            "session": session,
             "openid": target.get("openid"),
             "name": target.get("name") or target.get("openid"),
             "group_id": target.get("id"),
@@ -401,21 +570,21 @@ class NotificationEngine:
             "expires": now + PENDING_MAX_AGE,
             "attempts": 0,
         }
-        with self._pending_lock:
-            with self._state_lock:
-                st = room_state(self.store.state, room_id)
-                pending = st.get("pending")
-                if not isinstance(pending, list):
-                    pending = []
-                for i, old in enumerate(pending):
-                    if (isinstance(old, dict) and old.get("key") == event_key
-                            and old.get("openid") == item["openid"]):
-                        pending[i] = item
-                        break
-                else:
-                    pending.append(item)
-                st["pending"] = pending
-                self._save_state()
+        with self._state_lock:
+            checkpoint()
+            st = room_state(self.store.state, room_id)
+            pending = st.get("pending")
+            if not isinstance(pending, list):
+                pending = []
+            for i, old in enumerate(pending):
+                if (isinstance(old, dict) and old.get("key") == event_key
+                        and old.get("openid") == item["openid"]):
+                    pending[i] = item
+                    break
+            else:
+                pending.append(item)
+            st["pending"] = pending
+            # 调用者与发送进度一起原子保存，避免同一事件重复写盘。
         self.log.warning("已把失败群加入延迟补发队列：key=%s group=%s（%ss内重试）",
                          event_key, item["name"], PENDING_MAX_AGE)
 
@@ -440,7 +609,7 @@ class NotificationEngine:
                 retry_qq("补发合并封面+文案至 %s" % openid,
                          lambda: self._send_markdown_notice(
                              client, openid, text, image_url=cover,
-                             alt="B站直播通知"),
+                             alt="海月Fairy"),
                          attempts=2, logger=self.log)
                 return
             except Exception as e:
@@ -448,13 +617,28 @@ class NotificationEngine:
         retry_qq("补发文字至 %s" % openid, lambda: client.send_text(openid, text),
                  attempts=2, logger=self.log)
 
-    def _flush_pending(self, room, cfg):
+    def cancel_pending(self, rid, pid):
+        with self._state_lock:
+            if not pid or any(k[0] == rid for k in self._flushing):
+                return False
+            st = self.store.state["rooms"].get(rid, {})
+            queue = st.get("pending", [])
+            keep = [it for it in queue if it.get("_pid") != pid]
+            if len(keep) == len(queue):
+                return False
+            st["pending"] = keep
+            self._save_state()
+            return True
+
+    def _flush_pending(self, room, cfg, *, dynamic_only=False, live=None, session=""):
         rid = room["id"]
         bot_id = room.get("bot_id")
-        # 只允许一个线程补发；另一个线程的入队不会被旧快照覆盖（见下方按
-        # _pid 更新，而不是整体替换 st["pending"]）。
-        if not self._flush_lock.acquire(blocking=False):
-            return 0
+        # 不同房间、不同类型互不阻塞，按记录 ID 合并结果。
+        flight = (rid, dynamic_only)
+        with self._state_lock:
+            if flight in self._flushing:
+                return 0
+            self._flushing.add(flight)
         try:
             with self._state_lock:
                 st = room_state(self.store.state, rid)
@@ -483,12 +667,26 @@ class NotificationEngine:
                     if pid:
                         handled.add(pid)
                     continue
+                checkpoint()
+                key = item.get("key")
+                if not self._allowed(room, cfg, item):
+                    handled.add(pid)
+                    continue
+                if key not in ("open", "close") and not dynamic_only:
+                    continue
+                if key in ("open", "close"):
+                    if dynamic_only:
+                        continue
+                    if live is not None and ((key == "open") != bool(live) or
+                            (live and session and item.get("session") and item["session"] != session)):
+                        handled.add(pid)
+                        continue
                 if item.get("bot_id") and item.get("bot_id") != bot_id:
                     self.log.warning("丢弃属于其它机器人的补发项：%s", item.get("name"))
                     handled.add(pid)
                     continue
                 name = item.get("name") or item.get("openid")
-                if now >= float(item.get("expires") or 0):
+                if now < float(item.get("created") or 0) - 120 or now >= float(item.get("expires") or 0):
                     self.log.warning("补发已过期：key=%s group=%s", item.get("key"), name)
                     handled.add(pid)
                     continue
@@ -499,9 +697,16 @@ class NotificationEngine:
                 try:
                     self._send_pending_item(client, item, settings)
                     sent += 1
-                    handled.add(pid)
+                    self._record(room, "补发", item, "成功")
+                    # 立即确认已成功的单项，停止/重载不会让它重新进入下轮。
+                    with self._state_lock:
+                        st = self.store.state["rooms"].get(rid)
+                        if st:
+                            st["pending"] = [i for i in st["pending"] if i.get("_pid") != pid]
+                            self._save_state()
                     self.log.info("补发成功：key=%s group=%s", item.get("key"), name)
                 except Exception as e:
+                    self._record(room, "补发", item, "失败")
                     attempts[pid] = int(item.get("attempts") or 0) + 1
                     self.log.warning("补发失败：key=%s group=%s attempts=%s/%s：%s",
                                      item.get("key"), name, attempts[pid],
@@ -523,7 +728,8 @@ class NotificationEngine:
                     self._save_state()
             return sent
         finally:
-            self._flush_lock.release()
+            with self._state_lock:
+                self._flushing.discard(flight)
 
     # ------------------------------------------------------------ 开播/下播发送
     def _send_live_group(self, client, target, text, cover_url, settings, allow_at_all=False):
@@ -544,7 +750,7 @@ class NotificationEngine:
                 if combine and use_cover:
                     self._send_markdown_notice(client, openid, text,
                                                image_url=cover_url,
-                                               alt="B站直播通知", at_all=True,
+                                               alt="海月Fairy", at_all=True,
                                                on_send_attempt=_mark_attempt)
                 else:
                     _mark_attempt()
@@ -572,7 +778,7 @@ class NotificationEngine:
                     retry_qq("合并封面+文案至 %s" % openid,
                              lambda: self._send_markdown_notice(
                                  client, openid, text, image_url=cover_url,
-                                 alt="B站直播通知"),
+                                 alt="海月Fairy"),
                              logger=self.log)
                     self.log.info("已发送合并封面+文案 -> %s", openid)
                     return True, None
@@ -606,7 +812,7 @@ class NotificationEngine:
         except Exception as e:
             return False, e
 
-    def _deliver_live(self, room, cfg, text, cover, event_key, st):
+    def _deliver_live(self, room, cfg, text, cover, event_key, st, session=""):
         """向房间的群发送一条开播/下播通知；返回成功群数。"""
         bot_id = room.get("bot_id")
         targets = target_groups(cfg, room)
@@ -623,8 +829,10 @@ class NotificationEngine:
         failed = []
         allow_at_all = (event_key == "open" and effective_at_all(settings, room, "open"))
         for target in targets:
+            checkpoint()
             sent_ok, err = self._send_live_group(client, target, text, cover, settings,
                                                  allow_at_all=allow_at_all)
+            self._record(room, "开播" if event_key == "open" else "下播", target, "成功" if sent_ok else "失败")
             if sent_ok:
                 ok += 1
             else:
@@ -633,7 +841,7 @@ class NotificationEngine:
         if ok > 0 and failed:
             for target, err in failed:
                 if isinstance(err, TransientError):
-                    self._queue_pending(room["id"], bot_id, event_key, text, cover or "", target)
+                    self._queue_pending(room["id"], bot_id, event_key, text, cover or "", target, session=session)
         return ok
 
     # ------------------------------------------------------------ 直播轮询
@@ -644,16 +852,21 @@ class NotificationEngine:
         try:
             info = self._room_fetcher(int(room["room_id"]))
         except Exception as e:
+            checkpoint()
+            self._mark(room, "live", "失败")
             log.warning("直播间 %s 查询失败：%s", room.get("room_id"), e)
             return
+        checkpoint()
+        self._mark(room, "live", "正常")
         live = 1 if int(info.get("live_status") or 0) == 1 else 0
         title = info.get("title") or ""
         cover = info.get("user_cover") or ""
         with self._state_lock:
             st = room_state(self.store.state, rid)
             prev = st.get("live_status")
-        self._flush_pending(room, cfg)
-        log.info("直播间 %s 轮询：live_status=%s prev=%s title=%r",
+        self._image_cache.sizes = {}
+        self._flush_pending(room, cfg, live=live, session=info.get("live_time") or "")
+        self._summary((rid, "live"), "直播间 %s 轮询：live_status=%s prev=%s title=%r",
                  room.get("room_id"), live, prev, title)
         if prev is None:
             with self._state_lock:
@@ -673,8 +886,10 @@ class NotificationEngine:
                     name, title, room.get("room_id")),
                 name=name, title=title, room_id=room.get("room_id"))
             targets = target_groups(cfg, room)
-            sent = self._deliver_live(room, cfg, text, cover, "open", st)
+            sent = self._deliver_live(room, cfg, text, cover, "open", st, session=info.get("live_time") or "")
             if targets and sent == 0:
+                with self._state_lock:
+                    self._save_state()
                 log.error("直播间 %s 开播通知全群失败，下一轮重试", room.get("room_id"))
                 return
             with self._state_lock:
@@ -696,6 +911,8 @@ class NotificationEngine:
             targets = target_groups(cfg, room)
             sent = self._deliver_live(room, cfg, text, None, "close", st)
             if targets and sent == 0:
+                with self._state_lock:
+                    self._save_state()
                 log.error("直播间 %s 下播通知全群失败，下一轮重试", room.get("room_id"))
                 return
             with self._state_lock:
@@ -732,6 +949,7 @@ class NotificationEngine:
             c = self._dynamic_factory(room, settings) if self._dynamic_factory else \
                 self._make_dynamic_client(room, settings)
             with self._lock:
+                checkpoint()
                 self._dyn_clients[rid] = c
         return c
 
@@ -749,6 +967,7 @@ class NotificationEngine:
         failed = []
         bot_id = getattr(client, "bot_id", "")
         for g in targets:
+            checkpoint()
             openid = g.get("openid")
             if not openid:
                 continue
@@ -845,6 +1064,7 @@ class NotificationEngine:
         ok = 0
         try:
             for g in targets:
+                checkpoint()
                 openid = g.get("openid")
                 if not openid:
                     continue
@@ -921,7 +1141,8 @@ class NotificationEngine:
         if not (room.get("enable_dynamics", True) or room.get("enable_videos", True)):
             return
         # 动态的部分失败补发不依赖本轮是否出现新动态。
-        self._flush_pending(room, cfg)
+        self._image_cache.sizes = {}
+        self._flush_pending(room, cfg, dynamic_only=True)
         uid = int(room.get("dynamic_uid") or room.get("uid") or 0)
         if uid <= 0:
             log.warning("直播间 %s 动态 UID 无效，跳过", room.get("room_id"))
@@ -933,13 +1154,18 @@ class NotificationEngine:
         try:
             dc = self._get_dynamic_client(room, settings)
             items = dc.fetch_feed()
+            checkpoint()
+            self._mark(room, "dynamic", "正常")
         except BiliRisk as e:
+            checkpoint()
             with self._lock:
                 self._dyn_backoff[rid] = time.time() + int(dyn.get("backoff_on_412", 600))
+            self._mark(room, "dynamic", "风控退避")
             log.warning("B 站风控 412，直播间 %s 动态轮询暂停 %ss：%s",
                         room.get("room_id"), dyn.get("backoff_on_412", 600), e)
             return
         except Exception as e:
+            self._mark(room, "dynamic", "失败")
             log.warning("直播间 %s 动态查询失败：%s", room.get("room_id"), e)
             return
         if not items:
@@ -949,7 +1175,7 @@ class NotificationEngine:
         if not parsed:
             return
         parsed.sort(key=lambda p: (p["pub_ts"], id_key(p)))
-        log.info("直播间 %s 动态轮询：items=%s latest=%s", room.get("room_id"),
+        self._summary((rid, "dynamic"), "直播间 %s 动态轮询：items=%s latest=%s", room.get("room_id"),
                  len(parsed), parsed[-1]["id"])
         with self._state_lock:
             st = room_state(self.store.state, rid)
@@ -967,6 +1193,8 @@ class NotificationEngine:
             last_id = str(ds.get("last_id") or "")
         targets = target_groups(cfg, room)
         if not targets:
+            if (last_ts, last_id) == (parsed[-1]["pub_ts"], str(parsed[-1]["id"])):
+                return
             with self._state_lock:
                 ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
                 ds2["last_pub_ts"] = parsed[-1]["pub_ts"]
@@ -995,40 +1223,32 @@ class NotificationEngine:
             log.error("直播间 %s 的机器人不可用，无法发送动态", room.get("room_id"))
             return
         sent_count = 0
-        for p in new_items:
-            if dyn.get("skip_live_rcmd", True) and is_live_rcmd(p):
-                with self._state_lock:
-                    ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
-                    ds2["last_pub_ts"] = p["pub_ts"]
-                    ds2["last_id"] = p["id"]
-                    self._save_state()
-                log.info("已跳过直播自动动态（live_rcmd）：id=%s type=%s major=%s",
-                         p["id"], p.get("type"), p.get("major_type"))
-                continue
+        for index, p in enumerate(new_items):
+            checkpoint()
             is_video = is_video_dynamic(p)
-            if is_video and not room.get("enable_videos", True):
+            if ((dyn.get("skip_live_rcmd", True) and is_live_rcmd(p)) or
+                    not room.get("enable_videos" if is_video else "enable_dynamics", True)):
+                # 仅合并无需投递的连续记录。已发送的消息仍然逐条落盘。
                 with self._state_lock:
                     ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
-                    ds2["last_pub_ts"] = p["pub_ts"]
-                    ds2["last_id"] = p["id"]
-                    self._save_state()
-                log.info("已跳过新视频提醒（enable_videos=false）：id=%s type=%s",
-                         p["id"], p.get("type"))
-                continue
-            if (not is_video) and not room.get("enable_dynamics", True):
-                with self._state_lock:
-                    ds2 = room_state(self.store.state, rid).setdefault("dynamics", {})
-                    ds2["last_pub_ts"] = p["pub_ts"]
-                    ds2["last_id"] = p["id"]
-                    self._save_state()
-                log.info("已跳过普通动态提醒（enable_dynamics=false）：id=%s type=%s",
-                         p["id"], p.get("type"))
+                    ds2.update(last_pub_ts=p["pub_ts"], last_id=p["id"])
+                    if index == len(new_items) - 1:
+                        self._save_state()
+                log.info("已按规则跳过动态：id=%s", p["id"])
                 continue
             if sent_count >= int(dyn.get("max_per_cycle", 5)):
+                with self._state_lock:
+                    self._save_state()
                 break
             kind = "video" if is_video else "dynamic"
             sent, failed = self._send_dynamic(p, settings, client, targets, kind=kind, room=room)
+            bad = {g["id"] for g, _ in failed}
+            for g in targets:
+                self._record(room, "视频" if is_video else "动态", g,
+                             "失败" if not sent or g["id"] in bad else "成功")
             if sent == 0:
+                with self._state_lock:
+                    self._save_state()
                 log.error("动态 %s 所有群均发送失败，本轮停止，等待下次重试", p["id"])
                 return
             if failed:
@@ -1037,7 +1257,7 @@ class NotificationEngine:
                         self._queue_pending(
                             rid, room.get("bot_id"), "dynamic:" + p["id"],
                             self._dynamic_message_text(p, settings, kind),
-                            (p.get("images") or [""])[0], g)
+                            (p.get("images") or [""])[0], g, kind=kind)
                     else:
                         log.error("动态 %s 到 %s 发送失败（非瞬时，不补发）：%s",
                                   p["id"], g.get("name") or g.get("openid"), e)
